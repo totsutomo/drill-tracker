@@ -350,6 +350,22 @@ def seed_assessment(unit_id: int, payload: SeedAssessmentIn):
     return {"unit_id": unit_id, "level": payload.level, "problems_seeded": seeded, "problems_skipped": len(problem_ids) - seeded}
 
 
+@app.delete("/api/units/{unit_id}/seed-assessment", dependencies=[Depends(require_write_token)])
+def undo_seed_assessment(unit_id: int):
+    """単元一括自己申告の取り消し。その単元のsource='seed'のattemptだけを消す
+    (solve/importは触らない)。押し間違い用で、画面に取り消し手段がなかった(2026-10-30)。"""
+    conn = get_connection()
+    problem_ids = [r[0] for r in conn.execute(
+        "SELECT DISTINCT a.problem_id FROM attempts a JOIN problems p ON p.id = a.problem_id "
+        "WHERE p.unit_id = ? AND a.source = 'seed'", (unit_id,)).fetchall()]
+    for pid in problem_ids:
+        conn.execute("DELETE FROM attempts WHERE problem_id = ? AND source = 'seed'", (pid,))
+        recompute_problem_srs(conn, pid)
+    conn.commit()
+    conn.close()
+    return {"unit_id": unit_id, "problems_reverted": len(problem_ids)}
+
+
 # ---------- attempts ----------
 
 class AttemptIn(BaseModel):

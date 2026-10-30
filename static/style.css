@@ -379,7 +379,7 @@ select, input[type="text"], input[type="search"], input[type="date"], input[type
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
   padding: 8px 0; border-bottom: 1px solid var(--border);
 }
-.onboarding-unit-row.done { opacity: 0.35; }
+.onboarding-unit-row.done { opacity: 0.6; }
 .onboarding-unit-name { font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .onboarding-buttons { display: flex; gap: 4px; flex-shrink: 0; }
 .onboarding-buttons button {

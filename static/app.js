@@ -2711,6 +2711,7 @@ function renderOnboardingUnitRow(unit, sectionName) {
           body: JSON.stringify({ level, local_date: todayStr() }),
         });
         row.classList.add("done");
+        showSeedUndo(row, btns, unit, label);
       } catch (err) {
         showToast("保存に失敗しました");
         btn.disabled = false;
@@ -2725,6 +2726,32 @@ function renderOnboardingUnitRow(unit, sectionName) {
   row.appendChild(name);
   row.appendChild(btns);
   return row;
+}
+
+// 自己申告の直後は押し間違いの取り消し手段を出す(2026-10-30、誤押下で戻せなかった件の対策)。
+// 元のボタン群を退避して「〇〇で記録済み / 取り消し」に差し替え、取り消したら元に戻す
+function showSeedUndo(row, btns, unit, label) {
+  const original = Array.from(btns.children);
+  btns.replaceChildren();
+  const msg = document.createElement("span");
+  msg.className = "meta";
+  msg.textContent = `「${label}」で記録済み`;
+  const undo = document.createElement("button");
+  undo.textContent = "取り消し";
+  undo.addEventListener("click", async () => {
+    undo.disabled = true;
+    try {
+      await api(`/api/units/${unit.id}/seed-assessment`, { method: "DELETE" });
+      original.forEach((b) => { if (b.tagName === "BUTTON") b.disabled = false; });
+      btns.replaceChildren(...original);
+      row.classList.remove("done");
+      showToast("取り消しました");
+    } catch (err) {
+      showToast("取り消しに失敗しました");
+      undo.disabled = false;
+    }
+  });
+  btns.append(msg, undo);
 }
 
 document.getElementById("onboarding-close-btn").addEventListener("click", () => {

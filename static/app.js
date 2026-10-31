@@ -480,18 +480,85 @@ function renderToday() {
   const data = state.today;
   if (!data) return;
   if (data.streak_days != null) renderHeaderStreak(data.streak_days, data.streak_freeze_balance, data.streak_today_done);
-  document.getElementById("quota-solved").textContent = data.solved_today;
   document.getElementById("quota-target").textContent = data.daily_target;
-  document.getElementById("quota-achieved-msg").classList.toggle("hidden", data.solved_today < data.daily_target);
+  document.getElementById("quota-basis").textContent =
+    data.daily_target_mode === "auto" && data.auto_target_remaining != null
+      ? `(自動: 残り${data.auto_target_remaining}問、最長${data.auto_target_days}日)`
+      : "";
+  const cfg = window.DRILL_SYNC_CONFIG;
+  const link = document.getElementById("quota-compass-link");
+  link.classList.toggle("hidden", !(cfg && cfg.studyTrackerUrl));
+  if (cfg && cfg.studyTrackerUrl) link.href = cfg.studyTrackerUrl;
   document.getElementById("overdue-badge").textContent =
     data.overdue_total > 0 ? `復習待ち ${data.overdue_total}件` : "";
+  renderQuotaOnly();
+  renderTodayLists();
+}
 
-  const list = document.getElementById("today-queue");
-  list.innerHTML = "";
-  document.getElementById("today-empty").classList.toggle("hidden", data.queue.length > 0);
-  data.queue.forEach((p) => list.appendChild(renderTodayRow(p)));
+// 今日タブの2段構成(2026-10-31)。上=今日の目標ぶん(解いても行が消えず評価済みで残る)、
+// 下=目標を超えて解く用(解くたびに次の問題が補充され、常にextra_count件並ぶ)。
+// 以前は目標数ぶんだけ取得して解くたびに行を消していたため、手動リフレッシュするまで
+// 画面の問題が減る一方だった。評価済みの並びはdone_today(新しい順)を逆にして解いた順で使う。
+let todayRefillInFlight = false;
 
-  renderTodayDoneSection();
+function renderTodayLists() {
+  const data = state.today;
+  if (!data) return;
+  const target = data.daily_target;
+  const extraN = data.extra_count || 5;
+  const doneAsc = [...(data.done_today || [])].reverse();
+  const goalDone = doneAsc.slice(0, target);
+  const extraDone = doneAsc.slice(target);
+  const goalPendingN = Math.max(0, target - goalDone.length);
+  const goalPending = data.queue.slice(0, goalPendingN);
+  const extraPending = data.queue.slice(goalPendingN, goalPendingN + extraN);
+
+  const goalList = document.getElementById("today-goal-list");
+  goalList.innerHTML = "";
+  goalDone.forEach((a) => goalList.appendChild(renderTodayDoneRow(a)));
+  goalPending.forEach((p) => goalList.appendChild(renderTodayRow(p)));
+  const extraList = document.getElementById("today-extra-list");
+  extraList.innerHTML = "";
+  extraPending.forEach((p) => extraList.appendChild(renderTodayRow(p)));
+  extraDone.forEach((a) => extraList.appendChild(renderTodayDoneRow(a)));
+
+  document.getElementById("today-goal-total").textContent = target;
+  document.getElementById("today-goal-progress").textContent = `${goalDone.length} 評価済み / ${goalPendingN} 残り`;
+  document.getElementById("today-extra-progress").textContent = `今日の追加: ${extraDone.length}問`;
+  document.getElementById("today-empty").classList.toggle("hidden", data.queue.length > 0 || goalDone.length > 0);
+
+  document.getElementById("today-extra-list").classList.toggle("hidden", extraPending.length + extraDone.length === 0);
+
+  // 補充用のバッファが尽きそうなら裏でサーバーから取り直す(連続で解き続けた時だけ)。
+  // サーバーに残りが無い(queue_exhausted)時は空振りになるので取りに行かない
+  if (data.queue.length < goalPendingN + extraN && !data.queue_exhausted && !todayRefillInFlight) {
+    todayRefillInFlight = true;
+    setTimeout(refillTodayQueue, 800);
+  }
+}
+
+// 補充はキューだけを差し替える。loadToday()で状態全体を上書きすると、送信中の評価が
+// まだサーバーに届いていない時に「解いた行」が一瞬消えるため、送信中は待ち、done_today等には触れない
+let todayAttemptsInFlight = 0;
+
+async function refillTodayQueue() {
+  if (todayAttemptsInFlight > 0) {
+    setTimeout(refillTodayQueue, 800);
+    return;
+  }
+  try {
+    const data = await api(`/api/queue/today?date=${todayStr()}`);
+    if (todayAttemptsInFlight > 0 || !state.today) return;
+    const solvedIds = new Set((state.today.done_today || []).map((d) => d.id));
+    state.today.queue = data.queue.filter((p) => !solvedIds.has(p.id));
+    state.today.queue_exhausted = data.queue_exhausted;
+    syncTodayCache();
+    renderTodayLists();
+  } catch (err) {
+    // 補充は先回りの処理なので失敗しても黙っておく(次の評価でまた試す)
+  } finally {
+    todayRefillInFlight = false;
+  }
 }
 
 // 今日タブの行を問題idから探す。「メモを書いている間に他端末の更新でリスト全体が
@@ -499,7 +566,7 @@ function renderToday() {
 // 既に消えたノードを触ることになり画面に反映されない不具合があったため(2026-09-08発覚)、
 // row要素は保存せず、操作する瞬間に毎回IDで引き直す方式にした。
 function getTodayRowEl(problemId) {
-  return document.querySelector(`#today-queue .problem-row[data-problem-id="${problemId}"]`);
+  return document.querySelector(`#today-live-view .problem-row[data-problem-id="${problemId}"]`);
 }
 
 function renderTodayRow(problem) {
@@ -630,8 +697,7 @@ function addSolveToTodayState(problem, rating, { memo = null, mistakeType = null
 function rerenderTodayAfterStateChange() {
   if (!state.today) return;
   renderQuotaOnly();
-  renderTodayDoneSection();
-  document.getElementById("today-empty").classList.toggle("hidden", state.today.queue.length > 0);
+  renderTodayLists();
 }
 
 // 今日タブでの評価送信の共通処理(番号ボタンの即時評価・メモ付きモーダルの両方から呼ぶ)。
@@ -642,6 +708,7 @@ function rerenderTodayAfterStateChange() {
 async function recordTodayAttempt(problem, rating, { memo = null, mistakeType = null } = {}) {
   let ok = true;
   let entry;
+  todayAttemptsInFlight++;
   const created = optimistic(
     () => {
       entry = addSolveToTodayState(problem, rating, { memo, mistakeType });
@@ -661,6 +728,7 @@ async function recordTodayAttempt(problem, rating, { memo = null, mistakeType = 
   const label = `${problem.book_title || ""} #${problem.number}`;
   const token = offerUndo(`${label} を評価${rating}で記録`, () => undoTodayRating(entry, problem, label, created));
   await created.catch(() => clearUndo(token));
+  todayAttemptsInFlight--;
   return ok;
 }
 
@@ -739,18 +807,10 @@ function renderQuotaOnly() {
 
 // ---------- 今日タブ: 済みセクション(スクショのDONE/SKIPPEDグループ表示を参考に) ----------
 
-let todayDoneExpanded = false;
-
+// 旧「済み」セクションは2段構成に吸収した(評価済みの行は目標段・追加段にそのまま残る)。
+// 呼び出し元が多いので名前だけ残し、2段の再描画に流す
 function renderTodayDoneSection() {
-  const doneToday = (state.today && state.today.done_today) || [];
-  const section = document.getElementById("today-done-section");
-  section.classList.toggle("hidden", doneToday.length === 0);
-  document.getElementById("today-done-count").textContent = doneToday.length;
-  const list = document.getElementById("today-done-list");
-  list.innerHTML = "";
-  doneToday.forEach((a) => list.appendChild(renderTodayDoneRow(a)));
-  list.classList.toggle("hidden", !todayDoneExpanded);
-  document.getElementById("today-done-toggle").classList.toggle("expanded", todayDoneExpanded);
+  renderTodayLists();
 }
 
 function renderTodayDoneRow(a) {
@@ -903,11 +963,6 @@ async function saveTodayDoneMemo(a, memo, panelEl) {
     showToast("保存に失敗しました。もう一度お試しください");
   }
 }
-
-document.getElementById("today-done-toggle").addEventListener("click", () => {
-  todayDoneExpanded = !todayDoneExpanded;
-  renderTodayDoneSection();
-});
 
 // ---------- 今日タブ: 過去日の履歴閲覧(2026-09-24追加) ----------
 // 「今日タブは今日の分だけ、メモタブはメモ付きの記録だけしか見えず、昨日どこまでやったか
@@ -2617,6 +2672,8 @@ async function loadSettings() {
   const [settings, buildInfo] = await Promise.all([api("/api/settings"), api("/api/build-info")]);
   state.settings = settings;
   document.getElementById("setting-daily-target").value = settings.daily_target || 8;
+  document.getElementById("setting-target-mode").value = settings.daily_target_mode || "auto";
+  document.getElementById("setting-extra-count").value = settings.extra_count || 5;
   document.getElementById("setting-exam-date").value = settings.exam_target_date || "";
   renderBookTargetInputs(await ensureBooks().catch(() => []));
   const d = new Date(buildInfo.lastUpdated);
@@ -2632,6 +2689,8 @@ document.getElementById("settings-form").addEventListener("submit", async (e) =>
   });
   const payload = {
     daily_target: Number(document.getElementById("setting-daily-target").value) || 8,
+    daily_target_mode: document.getElementById("setting-target-mode").value,
+    extra_count: Number(document.getElementById("setting-extra-count").value) || 5,
     exam_target_date: document.getElementById("setting-exam-date").value || null,
     book_targets: bookTargets,
   };

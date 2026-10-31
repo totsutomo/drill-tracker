@@ -66,21 +66,23 @@
       <div id="today-live-view">
         <div class="today-quota-card">
           <div class="quota-number"><span id="quota-solved">-</span><span class="quota-sep">/</span><span id="quota-target">-</span></div>
-          <div class="quota-label">今日の目標</div>
-          <div class="quota-achieved hidden" id="quota-achieved-msg">今日の目標達成</div>
+          <div class="quota-label">今日の目標 <span id="quota-basis"></span></div>
+          <div class="quota-achieved hidden" id="quota-achieved-msg">今日の目標達成 <a id="quota-compass-link" class="link-btn" href="#" target="_blank" rel="noopener">Compassでチェックする</a></div>
         </div>
         <div class="overdue-badge" id="overdue-badge"></div>
         <p class="kbd-hint"><kbd>1</kbd>〜<kbd>5</kbd> 一番上の問題を評価 / <kbd>M</kbd> メモ付きで評価 / <kbd>Z</kbd> 直前の評価を取り消す / <kbd>?</kbd> (左<kbd>Shift</kbd>+<kbd>/</kbd>) ショートカット一覧</p>
-        <div id="today-queue" class="problem-list"></div>
+        <div class="today-section-head">
+          <span>今日の目標 (<span id="today-goal-total">0</span>問)</span>
+          <span id="today-goal-progress" class="today-section-sub"></span>
+        </div>
+        <div id="today-goal-list" class="problem-list"></div>
         <div id="today-empty" class="empty-state hidden">今日の問題はありません。お疲れさま。</div>
 
-        <div id="today-done-section" class="today-done-section hidden">
-          <button type="button" id="today-done-toggle" class="today-done-toggle">
-            <span>済み (<span id="today-done-count">0</span>)</span>
-            <span class="today-done-chevron">▸</span>
-          </button>
-          <div id="today-done-list" class="problem-list hidden"></div>
+        <div class="today-section-head">
+          <span>目標を超えて解く</span>
+          <span id="today-extra-progress" class="today-section-sub"></span>
         </div>
+        <div id="today-extra-list" class="problem-list today-extra-list"></div>
       </div>
 
       <div id="today-history-view" class="hidden">
@@ -207,8 +209,17 @@
       <button type="button" id="settings-close" class="panel-close" aria-label="閉じる">×</button>
     </div>
     <form id="settings-form" class="settings-form">
-      <label>1日の目標問題数
+      <label>固定の場合の1日の目標問題数
         <input type="number" id="setting-daily-target" min="1" max="50" />
+      </label>
+      <label>目標問題数の決め方
+        <select id="setting-target-mode">
+          <option value="auto">自動(1周の目標日から計算、5〜12問)</option>
+          <option value="fixed">固定(下の問題数)</option>
+        </select>
+      </label>
+      <label>目標超えの追加問題を常に表示する数
+        <input type="number" id="setting-extra-count" min="1" max="30" />
       </label>
       <label>目標日(一橋大学 受験想定)
         <input type="date" id="setting-exam-date" />

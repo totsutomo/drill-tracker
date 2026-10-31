@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import uuid
 from datetime import date as dtdate
@@ -70,6 +71,50 @@ SEED_LEVEL_RATING = {"weak": 2, "normal": 3, "good": 4}
 
 def _all_settings(conn) -> dict:
     return {k: v for k, v in conn.execute("SELECT key, value FROM settings").fetchall()}
+
+
+# 自動目標の上下限(2026-10-31)。遅れた日に目標が跳ね上がってやる気を失わないよう、
+# 残り÷日数の素の値ではなくこの範囲に収める
+AUTO_TARGET_MIN = 5
+AUTO_TARGET_MAX = 12
+EXTRA_COUNT_DEFAULT = 5
+QUEUE_BUFFER = 30
+
+
+def _effective_daily_target(conn, date: str, settings: dict) -> dict:
+    """今日の目標問題数。mode=autoなら「1周の目標日」がある本の未着手問題数÷残り日数を
+    AUTO_TARGET_MIN〜MAXに収めた値、mode=fixedまたは目標日つきの本が無ければ設定の固定値。"""
+    fixed = int(settings.get("daily_target") or "8")
+    mode = settings.get("daily_target_mode") or "auto"
+    result = {"target": fixed, "mode": "fixed", "auto_raw": None, "auto_remaining": None, "auto_days": None}
+    if mode != "auto":
+        return result
+    rows = conn.execute(
+        "SELECT b.first_pass_target, "
+        "SUM(CASE WHEN p.srs_last_rating IS NULL AND p.retired_at IS NULL AND s.name != 'EXERCISE' "
+        "THEN 1 ELSE 0 END) "
+        "FROM books b JOIN sections s ON s.book_id = b.id JOIN problems p ON p.section_id = s.id "
+        "WHERE b.first_pass_target IS NOT NULL GROUP BY b.id"
+    ).fetchall()
+    # 締切が本ごとに違うので、本ごとの日割りを足す(締切が近い本ほど1日あたりが重い)
+    remaining = 0
+    latest_days = 0
+    per_day = 0.0
+    for target_date, unattempted in rows:
+        days = (dtdate.fromisoformat(target_date) - dtdate.fromisoformat(date)).days
+        if days < 0 or not unattempted:
+            continue
+        remaining += unattempted
+        latest_days = max(latest_days, days)
+        per_day += unattempted / max(days, 1)
+    if remaining == 0:
+        return result
+    raw = math.ceil(per_day)
+    result.update(
+        target=min(AUTO_TARGET_MAX, max(AUTO_TARGET_MIN, raw)),
+        mode="auto", auto_raw=raw, auto_remaining=remaining, auto_days=latest_days,
+    )
+    return result
 
 
 def _streak_ending_at(end_date: str, covered_dates: set) -> int:
@@ -545,7 +590,12 @@ def queue_today(date: str):
     # ヘッダーの連続日数を統計APIの応答待ち(旧: 起動から10秒以上「-」表示)にしないよう、ここでも返す
     settings = _all_settings(conn)
     streak_days, streak_freeze_balance, streak_today_done = _settle_streak_freeze(conn, date, settings)
-    daily_target = int(settings.get("daily_target") or "8")
+    target_info = _effective_daily_target(conn, date, settings)
+    daily_target = target_info["target"]
+    extra_count = max(1, int(settings.get("extra_count") or EXTRA_COUNT_DEFAULT))
+    # 目標段+追加段に必要な数に、解くたびの補充用バッファを足して返す(2026-10-31)。
+    # クライアントが評価のたびにここから補充するので、手動リフレッシュが要らない
+    queue_limit = daily_target + extra_count + QUEUE_BUFFER
 
     overdue_total = conn.execute(
         "SELECT COUNT(*) FROM problems p JOIN sections s ON p.section_id = s.id "
@@ -563,12 +613,12 @@ def queue_today(date: str):
             "AND p.srs_next_due_date IS NOT NULL AND p.srs_next_due_date <= ? "
             "ORDER BY p.srs_last_rating ASC, p.srs_next_due_date ASC, p.catalog_order ASC "
             "LIMIT ?",
-            (date, daily_target),
+            (date, queue_limit),
         )
     )
 
     queue = list(review_queue)
-    remaining = daily_target - len(queue)
+    remaining = queue_limit - len(queue)
     new_queue = []
     if remaining > 0:
         new_queue = rows_to_dicts(
@@ -592,6 +642,13 @@ def queue_today(date: str):
     return {
         "date": date,
         "daily_target": daily_target,
+        "daily_target_mode": target_info["mode"],
+        "auto_target_raw": target_info["auto_raw"],
+        "auto_target_remaining": target_info["auto_remaining"],
+        "auto_target_days": target_info["auto_days"],
+        "extra_count": extra_count,
+        # サーバーにもう補充できる問題が無い(要求した件数に満たなかった)印。クライアントが空振りで再取得し続けないため
+        "queue_exhausted": len(queue) < queue_limit,
         "streak_days": streak_days,
         "streak_freeze_balance": streak_freeze_balance,
         "streak_today_done": streak_today_done,
@@ -1099,6 +1156,8 @@ def stats_heatmap():
 
 class SettingsUpdate(BaseModel):
     daily_target: Optional[int] = None
+    daily_target_mode: Optional[str] = None  # "auto" | "fixed"
+    extra_count: Optional[int] = None
     exam_target_date: Optional[str] = None
     # 本ごとの1周の目標日 {book_id: "YYYY-MM-DD" | null}。nullで目標なしに戻す
     book_targets: Optional[dict[int, Optional[str]]] = None
@@ -1120,6 +1179,18 @@ def update_settings(payload: SettingsUpdate):
             "INSERT INTO settings (key, value) VALUES ('daily_target', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (str(payload.daily_target),),
+        )
+    if payload.daily_target_mode in ("auto", "fixed"):
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('daily_target_mode', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (payload.daily_target_mode,),
+        )
+    if payload.extra_count is not None:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('extra_count', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(max(1, min(30, payload.extra_count))),),
         )
     if payload.exam_target_date is not None:
         conn.execute(

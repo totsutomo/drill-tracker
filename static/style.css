@@ -520,3 +520,14 @@ select, input[type="text"], input[type="search"], input[type="date"], input[type
   /* 下のタブがなくなる分、トーストは下寄せ・本文の中央に */
   #toast-banner { bottom: 24px; left: calc(50% + 110px); }
 }
+
+/* 今日タブの2段構成(2026-10-31) */
+.today-section-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  color: var(--text-dim); font-size: 13px; font-weight: 600; margin: 18px 4px 8px;
+}
+.today-section-sub { font-size: 12px; font-weight: 400; }
+.today-extra-list { border: 1px dashed var(--border); border-radius: 12px; padding: 10px; }
+.today-done-row { border-left: 4px solid var(--good); }
+.quota-achieved .link-btn { margin-left: 8px; font-size: 12px; }
+#quota-basis { font-size: 11px; }

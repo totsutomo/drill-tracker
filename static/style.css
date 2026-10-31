@@ -531,3 +531,6 @@ select, input[type="text"], input[type="search"], input[type="date"], input[type
 .today-done-row { border-left: 4px solid var(--good); }
 .quota-achieved .link-btn { margin-left: 8px; font-size: 12px; }
 #quota-basis { font-size: 11px; }
+.quota-pair { display: flex; justify-content: center; gap: 40px; }
+.quota-new .quota-number { color: #e0b050; }
+.today-quota-card .quota-number { font-size: 36px; }

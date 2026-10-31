@@ -81,10 +81,12 @@ EXTRA_COUNT_DEFAULT = 5
 QUEUE_BUFFER = 30
 
 
-def _effective_daily_target(conn, date: str, settings: dict) -> dict:
-    """今日の目標問題数。mode=autoなら「1周の目標日」がある本の未着手問題数÷残り日数を
-    AUTO_TARGET_MIN〜MAXに収めた値、mode=fixedまたは目標日つきの本が無ければ設定の固定値。"""
-    fixed = int(settings.get("daily_target") or "8")
+def _effective_new_target(conn, date: str, settings: dict) -> dict:
+    """今日の「新規」(初めて解く問題)の目標数。mode=autoなら「1周の目標日」がある本の
+    未着手問題数÷残り日数をAUTO_TARGET_MIN〜MAXに収めた値、mode=fixedまたは目標日つきの本が
+    無ければ設定new_targetの固定値。復習の目標(settings.daily_target)とは別物
+    (2026-11-01: 復習が枠を埋めて新規が1問も増えない問題への対応で分離)。"""
+    fixed = int(settings.get("new_target") or "8")
     mode = settings.get("daily_target_mode") or "auto"
     result = {"target": fixed, "mode": "fixed", "auto_raw": None, "auto_remaining": None, "auto_days": None}
     if mode != "auto":
@@ -573,7 +575,9 @@ def _solved_on_date(conn, date: str):
     return rows_to_dicts(
         conn.execute(
             f"SELECT a.id AS attempt_id, a.rating AS rating, a.memo AS memo, "
-            f"a.mistake_type AS mistake_type, a.created_at AS created_at, {PROBLEM_DISPLAY_COLS} "
+            f"a.mistake_type AS mistake_type, a.created_at AS created_at, "
+            "NOT EXISTS (SELECT 1 FROM attempts a2 WHERE a2.problem_id = a.problem_id AND a2.id < a.id) AS is_new, "
+            f"{PROBLEM_DISPLAY_COLS} "
             f"FROM attempts a JOIN problems p ON a.problem_id = p.id {PROBLEM_DISPLAY_JOINS} "
             "WHERE a.source = 'solve' AND a.local_date = ? "
             "ORDER BY a.created_at DESC, a.id DESC",
@@ -590,8 +594,9 @@ def queue_today(date: str):
     # ヘッダーの連続日数を統計APIの応答待ち(旧: 起動から10秒以上「-」表示)にしないよう、ここでも返す
     settings = _all_settings(conn)
     streak_days, streak_freeze_balance, streak_today_done = _settle_streak_freeze(conn, date, settings)
-    target_info = _effective_daily_target(conn, date, settings)
-    daily_target = target_info["target"]
+    target_info = _effective_new_target(conn, date, settings)
+    new_target = target_info["target"]
+    daily_target = int(settings.get("daily_target") or "8")  # 復習の目標
     extra_count = max(1, int(settings.get("extra_count") or EXTRA_COUNT_DEFAULT))
     # 目標段+追加段に必要な数に、解くたびの補充用バッファを足して返す(2026-10-31)。
     # クライアントが評価のたびにここから補充するので、手動リフレッシュが要らない
@@ -617,20 +622,9 @@ def queue_today(date: str):
         )
     )
 
+    # 今日タブに出すのは復習だけ。新規は本棚などから自分で選んで解く前提で、数だけを
+    # new_target/new_solvedで返す(2026-11-01、とっつー要望)
     queue = list(review_queue)
-    remaining = queue_limit - len(queue)
-    new_queue = []
-    if remaining > 0:
-        new_queue = rows_to_dicts(
-            conn.execute(
-                f"SELECT {PROBLEM_DISPLAY_COLS} FROM problems p {PROBLEM_DISPLAY_JOINS} "
-                "WHERE p.retired_at IS NULL AND s.name != 'EXERCISE' "
-                "AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.problem_id = p.id) "
-                "ORDER BY p.catalog_order ASC LIMIT ?",
-                (remaining,),
-            )
-        )
-        queue.extend(new_queue)
 
     # 今日すでに解いた問題(evaluation付き)。キューから消すのではなく「済み」として
     # 別グループで見せ続けるための一覧(2026-09-08、とっつー要望: 消すとモチベが下がる)。
@@ -642,6 +636,8 @@ def queue_today(date: str):
     return {
         "date": date,
         "daily_target": daily_target,
+        "new_target": new_target,
+        "new_solved": sum(1 for a in done_today if a["is_new"]),
         "daily_target_mode": target_info["mode"],
         "auto_target_raw": target_info["auto_raw"],
         "auto_target_remaining": target_info["auto_remaining"],
@@ -655,7 +651,6 @@ def queue_today(date: str):
         "solved_today": solved_today,
         "overdue_total": overdue_total,
         "review_count": len(review_queue),
-        "new_count": len(new_queue),
         "queue": queue,
         "done_today": done_today,
     }
@@ -1155,7 +1150,8 @@ def stats_heatmap():
 # ---------- 設定 ----------
 
 class SettingsUpdate(BaseModel):
-    daily_target: Optional[int] = None
+    daily_target: Optional[int] = None  # 復習の目標
+    new_target: Optional[int] = None  # 新規の目標(固定モード時)
     daily_target_mode: Optional[str] = None  # "auto" | "fixed"
     extra_count: Optional[int] = None
     exam_target_date: Optional[str] = None
@@ -1179,6 +1175,12 @@ def update_settings(payload: SettingsUpdate):
             "INSERT INTO settings (key, value) VALUES ('daily_target', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (str(payload.daily_target),),
+        )
+    if payload.new_target is not None:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('new_target', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(max(1, min(50, payload.new_target))),),
         )
     if payload.daily_target_mode in ("auto", "fixed"):
         conn.execute(

@@ -480,11 +480,10 @@ function renderToday() {
   const data = state.today;
   if (!data) return;
   if (data.streak_days != null) renderHeaderStreak(data.streak_days, data.streak_freeze_balance, data.streak_today_done);
-  document.getElementById("quota-target").textContent = data.daily_target;
   document.getElementById("quota-basis").textContent =
     data.daily_target_mode === "auto" && data.auto_target_remaining != null
-      ? `(自動: 残り${data.auto_target_remaining}問、最長${data.auto_target_days}日)`
-      : "";
+      ? `新規の目標は自動計算(1周の目標日まで 未着手${data.auto_target_remaining}問、最長${data.auto_target_days}日)。新規は本棚などから好きに解く`
+      : "新規は本棚などから好きに解く";
   const cfg = window.DRILL_SYNC_CONFIG;
   const link = document.getElementById("quota-compass-link");
   link.classList.toggle("hidden", !(cfg && cfg.studyTrackerUrl));
@@ -506,7 +505,8 @@ function renderTodayLists() {
   if (!data) return;
   const target = data.daily_target;
   const extraN = data.extra_count || 5;
-  const doneAsc = [...(data.done_today || [])].reverse();
+  // 新規(初めて解いた問題)は数字だけで数え、リストには出さない。リストは復習の行だけ
+  const doneAsc = [...(data.done_today || [])].filter((a) => !a.is_new).reverse();
   const goalDone = doneAsc.slice(0, target);
   const extraDone = doneAsc.slice(target);
   const goalPendingN = Math.max(0, target - goalDone.length);
@@ -525,7 +525,7 @@ function renderTodayLists() {
   document.getElementById("today-goal-total").textContent = target;
   document.getElementById("today-goal-progress").textContent = `${goalDone.length} 評価済み / ${goalPendingN} 残り`;
   document.getElementById("today-extra-progress").textContent = `今日の追加: ${extraDone.length}問`;
-  document.getElementById("today-empty").classList.toggle("hidden", data.queue.length > 0 || goalDone.length > 0);
+  document.getElementById("today-empty").classList.toggle("hidden", data.queue.length > 0 || doneAsc.length > 0);
 
   document.getElementById("today-extra-list").classList.toggle("hidden", extraPending.length + extraDone.length === 0);
 
@@ -679,6 +679,8 @@ function addSolveToTodayState(problem, rating, { memo = null, mistakeType = null
     mistake_type: mistakeType,
     created_at: new Date().toISOString(),
     attempt_id: null,
+    // 評価前に1度も解いていない問題=新規。本棚タブから評価した時もここを通る
+    is_new: problem.srs_last_rating == null,
   };
   state.today.queue = state.today.queue.filter((p) => p.id !== problem.id);
   state.today.solved_today++;
@@ -777,7 +779,8 @@ async function undoTodayRating(entry, problem, label, created) {
   // そのものなので、srs_*系フィールドはrateされる前の値のまま=キューに戻す表示として正しい)。
   if (state.today) {
     state.today.done_today = (state.today.done_today || []).filter((d) => d !== entry);
-    state.today.queue = [problem, ...state.today.queue.filter((p) => p.id !== problem.id)];
+    // 新規の問題はキュー(復習の一覧)に属さないので戻さない
+    if (!entry.is_new) state.today.queue = [problem, ...state.today.queue.filter((p) => p.id !== problem.id)];
     state.today.solved_today = Math.max(0, state.today.solved_today - 1);
     if (entry.flippedStreak) {
       state.today.streak_today_done = false;
@@ -797,11 +800,17 @@ async function undoTodayRating(entry, problem, label, created) {
 }
 
 function renderQuotaOnly() {
-  if (!state.today) return;
-  document.getElementById("quota-solved").textContent = state.today.solved_today;
+  const d = state.today;
+  if (!d) return;
+  const newSolved = (d.done_today || []).filter((a) => a.is_new).length;
+  const reviewSolved = (d.done_today || []).length - newSolved;
+  document.getElementById("quota-new-solved").textContent = newSolved;
+  document.getElementById("quota-new-target").textContent = d.new_target;
+  document.getElementById("quota-solved").textContent = reviewSolved;
+  document.getElementById("quota-target").textContent = d.daily_target;
   document.getElementById("quota-achieved-msg").classList.toggle(
     "hidden",
-    state.today.solved_today < state.today.daily_target
+    !(newSolved >= d.new_target && reviewSolved >= d.daily_target)
   );
 }
 
@@ -1481,6 +1490,9 @@ function renderBookshelfRow(problem, book) {
     applyRatingPreview(rating);
     refreshBookshelfSummary();
     // 今日タブが裏で開いていなくても「済み」件数へ即反映する(2026-09-19)。
+    // namedProblemは行を作った時点のコピーなので、2回目以降の評価でも新規扱いにならないよう
+    // 今回の評価前のsrs_last_ratingを毎回書き戻す(新規かどうかの判定に使う)
+    namedProblem.srs_last_rating = prevFields.srs_last_rating;
     const todayEntry = addSolveToTodayState(namedProblem, rating, opts);
     if (todayEntry) rerenderTodayAfterStateChange();
     const created = submitAttempt(namedProblem, rating, opts).then((c) => {
@@ -2672,6 +2684,7 @@ async function loadSettings() {
   const [settings, buildInfo] = await Promise.all([api("/api/settings"), api("/api/build-info")]);
   state.settings = settings;
   document.getElementById("setting-daily-target").value = settings.daily_target || 8;
+  document.getElementById("setting-new-target").value = settings.new_target || 8;
   document.getElementById("setting-target-mode").value = settings.daily_target_mode || "auto";
   document.getElementById("setting-extra-count").value = settings.extra_count || 5;
   document.getElementById("setting-exam-date").value = settings.exam_target_date || "";
@@ -2689,6 +2702,7 @@ document.getElementById("settings-form").addEventListener("submit", async (e) =>
   });
   const payload = {
     daily_target: Number(document.getElementById("setting-daily-target").value) || 8,
+    new_target: Number(document.getElementById("setting-new-target").value) || 8,
     daily_target_mode: document.getElementById("setting-target-mode").value,
     extra_count: Number(document.getElementById("setting-extra-count").value) || 5,
     exam_target_date: document.getElementById("setting-exam-date").value || null,

@@ -2544,7 +2544,7 @@ function renderBurndown() {
   const gridAt = (day, label) => {
     const gx = x(day);
     s += `<line x1="${gx}" x2="${gx}" y1="${T}" y2="${H - B}" stroke="var(--bg-elevated)" stroke-dasharray="2 3" />`;
-    const clear = xLabels.every((l) => Math.abs(l.x - gx) >= 34) && gx - lastLabelX >= 40 && gx + 16 <= W;
+    const clear = label !== null && xLabels.every((l) => Math.abs(l.x - gx) >= 34) && gx - lastLabelX >= 40 && gx + 16 <= W;
     if (clear) {
       xLabels.push({ x: gx, s: label, anchor: "middle" });
       lastLabelX = gx;
@@ -2553,7 +2553,8 @@ function renderBurndown() {
   if (past + future <= 200) {
     // 半年くらいまでは1週間ごと(今日から数えて7日おき)に縦線、日付のラベルは重ならない間隔に間引く
     for (let day = -Math.floor(past / 7) * 7; day <= future; day += 7) {
-      if (day !== 0) gridAt(day, fmtShortDate(addDaysLocal(today, day), today));
+      // 今日にも縦線は引く(ラベルは「今日」が別に出ているので日付ラベルは付けない)
+      gridAt(day, day === 0 ? null : fmtShortDate(addDaysLocal(today, day), today));
     }
   } else {
     // それより長い時は月の初めごと

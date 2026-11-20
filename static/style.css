@@ -534,3 +534,63 @@ select, input[type="text"], input[type="search"], input[type="date"], input[type
 .quota-pair { display: flex; justify-content: center; gap: 40px; }
 .quota-new .quota-number { color: #e0b050; }
 .today-quota-card .quota-number { font-size: 36px; }
+
+/* ---------- アップデートバナー & APP INFO 更新履歴 ---------- */
+.update-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 0 0 12px; padding: 10px 12px; background: var(--accent-dim);
+  border: 1px solid rgba(91, 157, 240, 0.45); border-radius: 10px; font-size: 13px;
+}
+.update-banner-text { min-width: 0; flex: 1; line-height: 1.4; }
+.update-banner-label { color: var(--accent); font-weight: 700; margin-right: 6px; }
+.update-banner-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.update-banner-btn {
+  background: var(--accent); color: #171923; border: none; border-radius: 6px;
+  padding: 6px 11px; min-height: 34px; font-size: 12px; font-weight: 700; cursor: pointer;
+}
+.update-banner-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 34px; min-height: 34px; padding: 6px; background: transparent;
+  color: var(--text-dim); border: none; border-radius: 6px; cursor: pointer;
+}
+.update-banner-close:hover { color: var(--text); background: var(--bg-card); }
+
+.app-info-card {
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+.app-info-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.app-info-title {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: var(--text-dim);
+}
+.latest-release-box {
+  margin-top: 8px; padding: 10px 12px; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; font-size: 12px;
+}
+.latest-release-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-weight: 700;
+}
+.latest-release-items {
+  margin: 6px 0 0; padding-left: 16px; color: var(--text-dim); line-height: 1.5;
+}
+.changelog-modal-head {
+  display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;
+}
+.changelog-modal-head h2 { margin: 0; font-size: 17px; }
+.changelog-list {
+  display: flex; flex-direction: column; gap: 12px; max-height: 65vh; overflow-y: auto;
+}
+.changelog-card {
+  padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+}
+.changelog-card-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-weight: 700; font-size: 14px;
+}
+.changelog-badge {
+  display: inline-block; margin-left: 8px; padding: 2px 7px; font-size: 11px; font-weight: 700;
+  color: #171923; background: var(--accent); border-radius: 999px; vertical-align: 1px;
+}
+.changelog-card ul {
+  margin: 8px 0 0; padding-left: 18px; color: var(--text-dim); font-size: 13px; line-height: 1.55;
+}

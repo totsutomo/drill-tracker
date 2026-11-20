@@ -602,21 +602,36 @@ def queue_today(date: str):
     # クライアントが評価のたびにここから補充するので、手動リフレッシュが要らない
     queue_limit = daily_target + extra_count + QUEUE_BUFFER
 
-    overdue_total = conn.execute(
-        "SELECT COUNT(*) FROM problems p JOIN sections s ON p.section_id = s.id "
+    overdue_row = conn.execute(
+        "SELECT COUNT(*), "
+        "SUM(CASE WHEN COALESCE(p.srs_min_rating, p.srs_last_rating) <= 3 THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN COALESCE(p.srs_min_rating, p.srs_last_rating) >= 4 THEN 1 ELSE 0 END) "
+        "FROM problems p JOIN sections s ON p.section_id = s.id "
         "WHERE p.retired_at IS NULL AND s.name != 'EXERCISE' "
         "AND p.srs_next_due_date IS NOT NULL AND p.srs_next_due_date <= ?",
         (date,),
-    ).fetchone()[0]
+    ).fetchone()
+    overdue_total = overdue_row[0] or 0
+    overdue_priority = overdue_row[1] or 0
+    overdue_check = overdue_row[2] or 0
 
     # 2026-09-08: とりあえずEXERCISEセクションは今日の出題対象から除外(とっつー要望)。
-    # 恒久的に外すのか設定で切り替えたいのかは未確定なので、いったんハードコードで絞る。
+    # 2026-11-20: 出題順を「1.現在1〜3(直近で解けなかった) → 2.過去に1〜2をつけた重点問題 →
+    # 3.過去に3をつけた問題 → 4.初見4・5の忘却チェック」の優先階層に変更。
     review_queue = rows_to_dicts(
         conn.execute(
             f"SELECT {PROBLEM_DISPLAY_COLS} FROM problems p {PROBLEM_DISPLAY_JOINS} "
             "WHERE p.retired_at IS NULL AND s.name != 'EXERCISE' "
             "AND p.srs_next_due_date IS NOT NULL AND p.srs_next_due_date <= ? "
-            "ORDER BY p.srs_last_rating ASC, p.srs_next_due_date ASC, p.catalog_order ASC "
+            "ORDER BY "
+            "CASE WHEN p.srs_last_rating <= 3 THEN 1 "
+            "     WHEN COALESCE(p.srs_min_rating, p.srs_last_rating) <= 2 THEN 2 "
+            "     WHEN COALESCE(p.srs_min_rating, p.srs_last_rating) = 3 THEN 3 "
+            "     ELSE 4 END ASC, "
+            "COALESCE(p.srs_min_rating, p.srs_last_rating) ASC, "
+            "p.srs_last_rating ASC, "
+            "p.srs_next_due_date ASC, "
+            "p.catalog_order ASC "
             "LIMIT ?",
             (date, queue_limit),
         )
@@ -650,6 +665,8 @@ def queue_today(date: str):
         "streak_today_done": streak_today_done,
         "solved_today": solved_today,
         "overdue_total": overdue_total,
+        "overdue_priority": overdue_priority,
+        "overdue_check": overdue_check,
         "review_count": len(review_queue),
         "queue": queue,
         "done_today": done_today,

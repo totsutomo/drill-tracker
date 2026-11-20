@@ -53,6 +53,18 @@
   </header>
 
   <main id="app-main">
+    <div id="update-banner" class="update-banner hidden" role="status">
+      <div class="update-banner-text">
+        <span class="update-banner-label" id="update-banner-date"></span>
+        <strong id="update-banner-title"></strong>
+      </div>
+      <div class="update-banner-actions">
+        <button type="button" id="update-banner-open" class="update-banner-btn">更新内容</button>
+        <button type="button" id="update-banner-close" class="update-banner-close" aria-label="お知らせを閉じる">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
 
     <!-- 今日 -->
     <section id="tab-today" class="tab-panel active">
@@ -239,7 +251,14 @@
     </form>
     <button id="open-onboarding-btn-2" class="link-btn">単元をまとめて評価する画面を開く</button>
     <button type="button" id="shortcut-help-btn" class="link-btn kbd-only">キーボードショートカット一覧</button>
-    <p class="meta" id="settings-last-updated">最終更新: 確認中...</p>
+    <div class="app-info-card">
+      <div class="app-info-head">
+        <span class="app-info-title">APP INFO</span>
+        <button type="button" id="changelog-open-btn" class="link-btn">更新履歴を見る</button>
+      </div>
+      <p class="meta" id="settings-last-updated">Last updated: 確認中...</p>
+      <div id="settings-latest-release" class="latest-release-box"></div>
+    </div>
   </aside>
 
   <!-- 重要な問題(本を横断してまとめて見るドロワー) -->
@@ -295,6 +314,17 @@
       <div class="overlay-actions">
         <button id="shortcut-help-close">閉じる</button>
       </div>
+    </div>
+  </div>
+
+  <!-- 更新履歴モーダル(APP INFO / アップデートバナーから開く) -->
+  <div id="changelog-overlay" class="overlay hidden" role="dialog" aria-label="更新履歴">
+    <div class="overlay-inner">
+      <div class="changelog-modal-head">
+        <h2>更新履歴</h2>
+        <button type="button" id="changelog-close" class="panel-close" aria-label="閉じる">×</button>
+      </div>
+      <div id="changelog-list" class="changelog-list"></div>
     </div>
   </div>
 

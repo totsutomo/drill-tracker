@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS problems (
     retired_at TEXT,
     starred_at TEXT,
     srs_last_rating INTEGER,
+    srs_min_rating INTEGER,
     srs_next_due_date TEXT,
     srs_streak INTEGER DEFAULT 0,
     srs_graduated INTEGER DEFAULT 0,
@@ -111,17 +112,16 @@ DEFAULT_SETTINGS = {
     "exam_target_date": "2027-12-01",
 }
 
-# SRSの復習間隔(評価1-5)。評価4以上が2回連続(srs_streak>=2)になった時点で
-# 卒業扱いとしてGRADUATED_INTERVAL_DAYSに差し替える(compute_next_srs_state参照)。
-INTERVAL_DAYS = {1: 1, 2: 2, 3: 4, 4: 8, 5: 15}
-GRADUATED_INTERVAL_DAYS = 60
-
-# 一周目(カタログ全問題への初回着手)が終わるまでの一時的な間隔(2026-09-24、とっつー要望)。
-# 間違えた問題がすぐ復習キューの先頭に戻ってきて新規問題の出題枠を食い、解き方を覚えて
-# しまうだけの実践的でない練習になっていた。一周目が終わっていない間はこちらを使い、
-# 一周目が完了(全問題に1回は着手済み)した時点でINTERVAL_DAYSに自動で戻る
-# (is_first_pass_in_progress/compute_next_srs_state参照)。
-FIRST_PASS_INTERVAL_DAYS = {1: 3, 2: 5, 3: 7, 4: 10, 5: 15}
+# SRSの復習間隔(評価1-5)。その問題の過去最低評価(min_rating = どれだけ深くつまずいたか)と
+# 連続4以上回数(srs_streak)に応じて次回の復習間隔と卒業(srs_graduated)を決める(2026-11-20改定)。
+# - 過去に1・2がある問題(最重点): 評価4以上が2回連続(streak>=2)で卒業(自動出題完了)。
+#   1回目の4は14日後、1回目の5は21日後に定着テスト。
+# - 過去に3が最低の問題: 評価5を1回取るか、評価4を2回連続で卒業。1回目の4は21日後。
+# - 初見4・5(1〜3が一度もない問題): 初見4は35日後、初見5は60日後に1回だけ忘却チェックを出し、
+#   そこで4以上(streak>=2)なら卒業(「もう出さない」との違いとして1回は忘却確認を行う)。
+STUMBLED_12_INTERVAL_DAYS = {1: 3, 2: 5, 3: 7, 4: 14, 5: 21}
+STUMBLED_3_INTERVAL_DAYS = {1: 3, 2: 5, 3: 10, 4: 21, 5: 30}
+FIRST_PASS_CLEAN_INTERVAL_DAYS = {4: 35, 5: 60}
 
 
 # study-trackerと同じ理由: リクエストのたびに(特にTursoのようなリモートDBへ)新規接続を
@@ -280,11 +280,23 @@ def _migrate(conn):
     cols = {row[1] for row in conn.execute("PRAGMA table_info(problems)").fetchall()}
     if "starred_at" not in cols:
         conn.execute("ALTER TABLE problems ADD COLUMN starred_at TEXT")
+    needs_srs_recompute = False
+    if "srs_min_rating" not in cols:
+        conn.execute("ALTER TABLE problems ADD COLUMN srs_min_rating INTEGER")
+        needs_srs_recompute = True
     # 本ごとの「1周の目標日」(2026-09-30)。NZ留学中は手元にある本(数Ⅱ・B・C)だけ帰国日までに1周する、
     # のように本によって締切が違う(手元にない本は目標なし)ため、settingsの受験日1つではなく本ごとに持つ
     book_cols = {row[1] for row in conn.execute("PRAGMA table_info(books)").fetchall()}
     if "first_pass_target" not in book_cols:
         conn.execute("ALTER TABLE books ADD COLUMN first_pass_target TEXT")
+    # SRSアルゴリズムv2(2026-11-20: 過去最低評価×現在評価のハイブリッド+卒業後は自動出題完了)への一括移行
+    algo_row = conn.execute("SELECT value FROM settings WHERE key = 'srs_algo_version'").fetchone()
+    if not algo_row or algo_row[0] != "2" or needs_srs_recompute:
+        recompute_all_problems_srs(conn)
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('srs_algo_version', '2') "
+            "ON CONFLICT(key) DO UPDATE SET value = '2'"
+        )
     conn.commit()
 
 
@@ -322,23 +334,32 @@ def is_first_pass_in_progress(conn) -> bool:
     return row is not None
 
 
-def compute_next_srs_state(prior_streak: int, rating: int, source: str = "solve", first_pass_mode: bool = False):
-    """評価1件を反映した後のstreak/graduated/次回までの日数を返す。
-    (新streak, 新graduated, 次回までの日数)
+def compute_next_srs_state(
+    prior_streak: int,
+    rating: int,
+    source: str = "solve",
+    prior_min_rating: int | None = None,
+):
+    """評価1件を反映した後の(新streak, 新graduated, 次回までの日数またはNone, 新min_rating)を返す。
     source='seed'(7.5章の単元一括自己申告)は実際に解いた確認ではないため、
     rating>=4でも卒業ロジックのstreakには一切寄与させない。
-    first_pass_mode=Trueの間はFIRST_PASS_INTERVAL_DAYSを使う(is_first_pass_in_progress参照)。"""
+    卒業(new_graduated=1)した問題はinterval=None(srs_next_due_date=NULL)となり自動復習キューから卒業する。"""
+    min_rating = rating if prior_min_rating is None else min(prior_min_rating, rating)
     if source == "seed":
         new_streak = 0
     else:
         new_streak = prior_streak + 1 if rating >= 4 else 0
-    new_graduated = 1 if new_streak >= 2 else 0
-    if new_graduated:
-        interval = GRADUATED_INTERVAL_DAYS
+
+    if min_rating <= 2:
+        new_graduated = 1 if new_streak >= 2 else 0
+        interval = None if new_graduated else STUMBLED_12_INTERVAL_DAYS[rating]
+    elif min_rating == 3:
+        new_graduated = 1 if (source != "seed" and (rating == 5 or new_streak >= 2)) else 0
+        interval = None if new_graduated else STUMBLED_3_INTERVAL_DAYS[rating]
     else:
-        interval_table = FIRST_PASS_INTERVAL_DAYS if first_pass_mode else INTERVAL_DAYS
-        interval = interval_table[rating]
-    return new_streak, new_graduated, interval
+        new_graduated = 1 if new_streak >= 2 else 0
+        interval = None if new_graduated else FIRST_PASS_CLEAN_INTERVAL_DAYS[rating]
+    return new_streak, new_graduated, interval, min_rating
 
 
 def recompute_problem_srs(conn, problem_id: int):
@@ -353,22 +374,57 @@ def recompute_problem_srs(conn, problem_id: int):
     rows = cur.fetchall()
     if not rows:
         conn.execute(
-            "UPDATE problems SET srs_last_rating = NULL, srs_next_due_date = NULL, "
+            "UPDATE problems SET srs_last_rating = NULL, srs_min_rating = NULL, srs_next_due_date = NULL, "
             "srs_streak = 0, srs_graduated = 0 WHERE id = ?",
             (problem_id,),
         )
         return
 
-    first_pass_mode = is_first_pass_in_progress(conn)
     streak, graduated = 0, 0
-    last_rating, next_due = None, None
+    last_rating, min_rating, next_due = None, None, None
     for rating, local_date, source in rows:
-        streak, graduated, interval = compute_next_srs_state(streak, rating, source, first_pass_mode)
+        streak, graduated, interval, min_rating = compute_next_srs_state(
+            streak, rating, source, min_rating
+        )
         last_rating = rating
-        next_due = add_days(local_date, interval)
+        next_due = None if interval is None else add_days(local_date, interval)
 
     conn.execute(
-        "UPDATE problems SET srs_last_rating = ?, srs_next_due_date = ?, "
+        "UPDATE problems SET srs_last_rating = ?, srs_min_rating = ?, srs_next_due_date = ?, "
         "srs_streak = ?, srs_graduated = ? WHERE id = ?",
-        (last_rating, next_due, streak, graduated, problem_id),
+        (last_rating, min_rating, next_due, streak, graduated, problem_id),
     )
+
+
+def recompute_all_problems_srs(conn):
+    """全問題のSRS状態をattempts履歴から一括で再計算する(アルゴリズム改定時のマイグレーション用)。
+    Tursoとの往復を最小限にするため、全attemptsを1回のSELECTで読み、executemanyで一括更新する。"""
+    rows = conn.execute(
+        "SELECT problem_id, rating, local_date, source FROM attempts "
+        "ORDER BY problem_id ASC, local_date ASC, created_at ASC, id ASC"
+    ).fetchall()
+    by_prob: dict[int, list] = {}
+    for pid, rating, local_date, source in rows:
+        by_prob.setdefault(pid, []).append((rating, local_date, source))
+
+    conn.execute(
+        "UPDATE problems SET srs_last_rating = NULL, srs_min_rating = NULL, srs_next_due_date = NULL, "
+        "srs_streak = 0, srs_graduated = 0"
+    )
+    updates = []
+    for pid, att_list in by_prob.items():
+        streak, graduated = 0, 0
+        last_rating, min_rating, next_due = None, None, None
+        for rating, local_date, source in att_list:
+            streak, graduated, interval, min_rating = compute_next_srs_state(
+                streak, rating, source, min_rating
+            )
+            last_rating = rating
+            next_due = None if interval is None else add_days(local_date, interval)
+        updates.append((last_rating, min_rating, next_due, streak, graduated, pid))
+    if updates:
+        conn.executemany(
+            "UPDATE problems SET srs_last_rating = ?, srs_min_rating = ?, srs_next_due_date = ?, "
+            "srs_streak = ?, srs_graduated = ? WHERE id = ?",
+            updates,
+        )

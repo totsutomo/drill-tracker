@@ -102,7 +102,7 @@ function renderStarredRow(p) {
   const summary = document.createElement("div");
   summary.className = "note-summary";
   summary.textContent = p.srs_last_rating
-    ? `評価${p.srs_last_rating} / 次回 ${p.srs_next_due_date}`
+    ? `評価${p.srs_last_rating} / ${p.srs_graduated || !p.srs_next_due_date ? "卒業" : `次回 ${p.srs_next_due_date}`}`
     : "未着手";
   card.appendChild(header);
   card.appendChild(summary);
@@ -331,18 +331,12 @@ function newClientId() {
   return "cid-" + Date.now() + "-" + Math.random().toString(16).slice(2);
 }
 
-// ---------- SRSプレビュー計算(2026-09-16追加、database.pyのcompute_next_srs_stateの複製) ----------
+// ---------- SRSプレビュー計算(2026-09-16追加、2026-11-20改定: database.pyのcompute_next_srs_stateの複製) ----------
 // 「本棚タブの評価ボタンを押した瞬間に次回予定日を表示したい」という楽観的更新のためだけの
-// クライアント側の見込み計算。本物の計算はあくまでサーバー(database.py)側で行われ、そちらが
-// 正。ここでの値はUIを一瞬で更新するための「たぶんこうなる」という予測に過ぎず、ズレていても
-// 実害はない(サーバーの計算結果を待って上書きすることはせず、ページを開き直せば正しい値になる
-// 程度の話)。ただし database.py の INTERVAL_DAYS / GRADUATED_INTERVAL_DAYS /
-// 卒業条件(streak>=2)を変更した時は、ここも必ず同じ値に直すこと。
-// 例外: database.py の FIRST_PASS_INTERVAL_DAYS(一周目が終わるまでの一時的な間隔延長、
-// 2026-09-24追加)はここには反映していない。この見込み値がその間だけ実際より短く出ることが
-// あるが、実際の記録直後に本物の値へ上書きされるため実害はない(意図的な未対応)。
-const SRS_INTERVAL_DAYS_PREVIEW = { 1: 1, 2: 2, 3: 4, 4: 8, 5: 15 };
-const SRS_GRADUATED_INTERVAL_DAYS_PREVIEW = 60;
+// クライアント側の見込み計算。本物の計算はあくまでサーバー(database.py)側で行われ、そちらが正。
+const SRS_STUMBLED_12_DAYS_PREVIEW = { 1: 3, 2: 5, 3: 7, 4: 14, 5: 21 };
+const SRS_STUMBLED_3_DAYS_PREVIEW = { 1: 3, 2: 5, 3: 10, 4: 21, 5: 30 };
+const SRS_FIRST_PASS_CLEAN_DAYS_PREVIEW = { 4: 35, 5: 60 };
 
 function addDaysLocal(dateStr, days) {
   const d = new Date(dateStr + "T00:00:00");
@@ -350,20 +344,37 @@ function addDaysLocal(dateStr, days) {
   return formatLocalDate(d);
 }
 
-// fromDateから新規に評価を1件追加した場合の見込みを返す。priorStreakは「この評価を
-// 追加する前」の problem.srs_streak をそのまま渡す(新規評価にのみ正確に使える。
-// 既存の評価を書き換える操作は「追加前のstreak」を復元できないため対象外)。
-function previewSrsNextDue(priorStreak, rating, fromDate) {
+// fromDateから新規に評価を1件追加した場合の見込みを返す。priorStreak・priorMinRatingは
+// 「この評価を追加する前」の problem.srs_streak / problem.srs_min_rating をそのまま渡す。
+function previewSrsNextDue(priorStreak, rating, fromDate, priorMinRating = null) {
+  const minRating = priorMinRating == null ? rating : Math.min(priorMinRating, rating);
   const newStreak = rating >= 4 ? priorStreak + 1 : 0;
-  const graduated = newStreak >= 2;
-  const interval = graduated ? SRS_GRADUATED_INTERVAL_DAYS_PREVIEW : SRS_INTERVAL_DAYS_PREVIEW[rating];
-  return { nextDue: addDaysLocal(fromDate, interval), streak: newStreak, graduated };
+  let graduated = false;
+  let interval = null;
+  if (minRating <= 2) {
+    graduated = newStreak >= 2;
+    interval = graduated ? null : SRS_STUMBLED_12_DAYS_PREVIEW[rating];
+  } else if (minRating === 3) {
+    graduated = rating === 5 || newStreak >= 2;
+    interval = graduated ? null : SRS_STUMBLED_3_DAYS_PREVIEW[rating];
+  } else {
+    graduated = newStreak >= 2;
+    interval = graduated ? null : SRS_FIRST_PASS_CLEAN_DAYS_PREVIEW[rating];
+  }
+  return {
+    nextDue: interval == null ? null : addDaysLocal(fromDate, interval),
+    streak: newStreak,
+    graduated,
+    minRating,
+  };
 }
 
 // count = これまでの記録の件数(履歴パネルに並ぶ数)。何回つまずいた問題かを開かずに分かるようにする(2026-09-27)
-function formatSrsMeta(rating, nextDue, graduated, count) {
+function formatSrsMeta(rating, nextDue, graduated, count, minRating = null) {
   const times = count ? `${count}回 / ` : "";
-  return `${times}評価${rating} / 次回 ${nextDue}${graduated ? " / 卒業" : ""}(タップで履歴)`;
+  const minBit = minRating != null && minRating < rating ? `(過去最低${minRating}) ` : "";
+  const dueBit = graduated || !nextDue ? "卒業" : `次回 ${nextDue}`;
+  return `${times}評価${rating} ${minBit}/ ${dueBit}(タップで履歴)`;
 }
 
 // ---------- アイコン(絵文字を使わず、アプリのトーンに合わせた線画SVGを共通定義) ----------
@@ -488,8 +499,18 @@ function renderToday() {
   const link = document.getElementById("quota-compass-link");
   link.classList.toggle("hidden", !(cfg && cfg.studyTrackerUrl));
   if (cfg && cfg.studyTrackerUrl) link.href = cfg.studyTrackerUrl;
-  document.getElementById("overdue-badge").textContent =
-    data.overdue_total > 0 ? `復習待ち ${data.overdue_total}件` : "";
+  const badgeEl = document.getElementById("overdue-badge");
+  if (data.overdue_priority != null && data.overdue_check != null) {
+    if (data.overdue_total <= 0) {
+      badgeEl.textContent = "";
+    } else if (data.overdue_check > 0) {
+      badgeEl.textContent = `重点 ${data.overdue_priority}件 / 確認 ${data.overdue_check}件`;
+    } else {
+      badgeEl.textContent = `重点復習 ${data.overdue_priority}件`;
+    }
+  } else {
+    badgeEl.textContent = data.overdue_total > 0 ? `復習待ち ${data.overdue_total}件` : "";
+  }
   renderQuotaOnly();
   renderTodayLists();
 }
@@ -587,7 +608,16 @@ function renderTodayRow(problem) {
   num.textContent = `${problem.book_title || ""} ${problem.section_name || ""} #${problem.number}`;
   const meta = document.createElement("div");
   meta.className = "p-meta";
-  meta.textContent = problem.unit_name || "";
+  const metaBits = [];
+  if (problem.srs_min_rating != null && problem.srs_min_rating <= 2) {
+    metaBits.push(`過去最低${problem.srs_min_rating}`);
+  } else if (problem.srs_min_rating === 3) {
+    metaBits.push("過去3");
+  } else if (problem.srs_min_rating >= 4) {
+    metaBits.push("忘却確認");
+  }
+  if (problem.unit_name) metaBits.push(problem.unit_name);
+  meta.textContent = metaBits.join(" ・ ");
   info.appendChild(num);
   info.appendChild(meta);
   // 本棚タブの履歴パネルをそのまま流用(過去の評価履歴を見たいだけで、
@@ -1446,7 +1476,7 @@ function renderBookshelfRow(problem, book) {
   const meta = document.createElement("div");
   meta.className = "p-meta";
   meta.textContent = problem.srs_last_rating
-    ? formatSrsMeta(problem.srs_last_rating, problem.srs_next_due_date, problem.srs_graduated, problem.attempt_count)
+    ? formatSrsMeta(problem.srs_last_rating, problem.srs_next_due_date, problem.srs_graduated, problem.attempt_count, problem.srs_min_rating)
     : "未着手";
   info.appendChild(num);
   info.appendChild(meta);
@@ -1460,14 +1490,16 @@ function renderBookshelfRow(problem, book) {
   // (既存評価の書き換え系操作は「追加前streak」を復元できないため対象外、そちらは
   // changeTodayDoneRating/changeHistoryRatingで別途コメント)。
   function applyRatingPreview(rating) {
-    const preview = previewSrsNextDue(problem.srs_streak || 0, rating, todayStr());
+    const priorMin = problem.srs_min_rating ?? problem.srs_last_rating ?? null;
+    const preview = previewSrsNextDue(problem.srs_streak || 0, rating, todayStr(), priorMin);
     problem.srs_last_rating = rating;
+    problem.srs_min_rating = preview.minRating;
     problem.srs_next_due_date = preview.nextDue;
     problem.srs_streak = preview.streak;
     problem.srs_graduated = preview.graduated ? 1 : 0;
     problem.attempt_count = (problem.attempt_count || 0) + 1;
     problem.last_solved_at = nowUtcSqlString();
-    meta.textContent = formatSrsMeta(rating, preview.nextDue, preview.graduated, problem.attempt_count);
+    meta.textContent = formatSrsMeta(rating, preview.nextDue, preview.graduated, problem.attempt_count, preview.minRating);
   }
 
   // 番号ボタン(メモなし)とメモ付きモーダルの共通処理。先にmeta表示・problemの状態・今日タブの
@@ -1476,6 +1508,7 @@ function renderBookshelfRow(problem, book) {
     const prevMeta = meta.textContent;
     const prevFields = {
       srs_last_rating: problem.srs_last_rating,
+      srs_min_rating: problem.srs_min_rating,
       srs_next_due_date: problem.srs_next_due_date,
       srs_streak: problem.srs_streak,
       srs_graduated: problem.srs_graduated,
@@ -1604,7 +1637,7 @@ async function refreshProblemHistory(problemId, panelEl, metaEl) {
   const detail = await api(`/api/problems/${problemId}`);
   if (metaEl) {
     metaEl.textContent = detail.srs_last_rating
-      ? formatSrsMeta(detail.srs_last_rating, detail.srs_next_due_date, detail.srs_graduated, (detail.attempts || []).length)
+      ? formatSrsMeta(detail.srs_last_rating, detail.srs_next_due_date, detail.srs_graduated, (detail.attempts || []).length, detail.srs_min_rating)
       : "未着手";
   }
   renderProblemHistory(panelEl, detail, metaEl);
@@ -1621,14 +1654,14 @@ async function refreshMetaOnly(problemId, metaEl) {
     // 履歴の削除・評価修正で未着手に戻る等した時、章の進捗と「続きから」も追いかけて直す
     const cached = findCatalogProblem(problemId);
     if (cached) {
-      for (const k of ["srs_last_rating", "srs_next_due_date", "srs_streak", "srs_graduated"]) cached[k] = detail[k];
+      for (const k of ["srs_last_rating", "srs_min_rating", "srs_next_due_date", "srs_streak", "srs_graduated"]) cached[k] = detail[k];
       cached.attempt_count = (detail.attempts || []).length;
       const solveTimes = (detail.attempts || []).filter((a) => a.source === "solve").map((a) => a.created_at).sort();
       cached.last_solved_at = solveTimes.length ? solveTimes[solveTimes.length - 1] : null;
       refreshBookshelfSummary();
     }
     metaEl.textContent = detail.srs_last_rating
-      ? formatSrsMeta(detail.srs_last_rating, detail.srs_next_due_date, detail.srs_graduated, (detail.attempts || []).length)
+      ? formatSrsMeta(detail.srs_last_rating, detail.srs_next_due_date, detail.srs_graduated, (detail.attempts || []).length, detail.srs_min_rating)
       : "未着手";
   } catch (err) {
     // 裏更新なので失敗は無視する
@@ -2679,7 +2712,136 @@ function renderHeatmap(data) {
   });
 }
 
-// ---------- 設定タブ ----------
+// ---------- 設定タブ & APP INFO(更新履歴・アップデートバナー、2026-11-20追加) ----------
+
+const RELEASES = [
+  {
+    id: "2026-11-20",
+    date: "20/11/2026",
+    title: "過去1・2重点の復習アルゴリズムと更新履歴",
+    items: [
+      "復習アルゴリズムを「過去の最低評価×今回の評価」のハイブリッド式に刷新。過去に1・2をつけた重点問題を14日・21日後に優先出題し、2回連続で評価4以上を取ると卒業(自動出題完了)になるようにしました",
+      "初見で評価5の問題は60日後、初見で評価4の問題は35日後に1回だけ忘却チェックを行い、そこで4以上なら卒業するようにしました(手動の「もう出さない」との使い分けを維持)",
+      "今日タブの出題順を「1.現在1〜3 → 2.過去に1〜2をつけた問題 → 3.過去に3をつけた問題 → 4.初見4・5の忘却チェック」の優先順に並べ替え、バッジに「重点 ◯件 / 確認 ◯件」の内訳と各行の「過去最低◯」を表示するようにしました",
+      "アップデート時の上部お知らせバナーと、設定画面下のAPP INFO(最終更新日時・更新履歴一覧)を追加しました",
+    ],
+  },
+  {
+    id: "2026-11-01",
+    date: "01/11/2026",
+    title: "今日タブを「復習専用」+ 新規目標の分離",
+    items: [
+      "今日タブのリストには復習問題だけを表示し、新規(初めて解く問題)は本棚から自由に選んで解いた数を「新規 n/目標」としてカウントするようにしました",
+      "1周の目標日と未着手問題数から新規の1日目標数を自動計算(5〜12問)するようにしました",
+    ],
+  },
+  {
+    id: "2026-10-31",
+    date: "31/10/2026",
+    title: "今日タブの2段構成と自動補充",
+    items: [
+      "今日タブを上段「今日の復習」と下段「復習を超えて解く」の2段構成にし、評価した問題がその場で緑線付きの済み表示に変わり次の問題が自動補充されるようにしました",
+    ],
+  },
+];
+
+const SEEN_RELEASE_KEY = "drill:seenRelease";
+const LATEST_RELEASE = RELEASES[0];
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function hasUnseenRelease() {
+  try {
+    return localStorage.getItem(SEEN_RELEASE_KEY) !== LATEST_RELEASE.id;
+  } catch {
+    return false;
+  }
+}
+
+function markReleaseSeen() {
+  try {
+    localStorage.setItem(SEEN_RELEASE_KEY, LATEST_RELEASE.id);
+  } catch {
+    // 端末に保存できなくても画面上の非表示は維持する
+  }
+}
+
+function formatBuildTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const day = String(d.getDate()).padStart(2, "0");
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const year = d.getFullYear();
+  const h24 = d.getHours();
+  const ampm = h24 >= 12 ? "pm" : "am";
+  const h12 = h24 % 12 || 12;
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${day}/${month}/${year}, ${h12}:${min} ${ampm}`;
+}
+
+function initUpdateNotice() {
+  const banner = document.getElementById("update-banner");
+  const dateEl = document.getElementById("update-banner-date");
+  const titleEl = document.getElementById("update-banner-title");
+  if (banner && dateEl && titleEl) {
+    dateEl.textContent = `Updated (${LATEST_RELEASE.date}):`;
+    titleEl.textContent = LATEST_RELEASE.title;
+    banner.classList.toggle("hidden", !hasUnseenRelease());
+  }
+  const latestBox = document.getElementById("settings-latest-release");
+  if (latestBox) {
+    latestBox.innerHTML = `
+      <div class="latest-release-head">
+        <span>${escapeHtml(LATEST_RELEASE.title)}</span>
+        <span class="meta">${escapeHtml(LATEST_RELEASE.date)}</span>
+      </div>
+      <ul class="latest-release-items">
+        ${LATEST_RELEASE.items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+      </ul>`;
+  }
+}
+
+function openChangelogModal() {
+  markReleaseSeen();
+  document.getElementById("update-banner")?.classList.add("hidden");
+  const list = document.getElementById("changelog-list");
+  if (list) {
+    list.innerHTML = RELEASES.map((rel, idx) => `
+      <div class="changelog-card">
+        <div class="changelog-card-head">
+          <span>${escapeHtml(rel.title)}${idx === 0 ? '<span class="changelog-badge">最新</span>' : ""}</span>
+          <span class="meta">${escapeHtml(rel.date)}</span>
+        </div>
+        <ul>${rel.items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+      </div>`).join("");
+  }
+  document.getElementById("changelog-overlay")?.classList.remove("hidden");
+}
+
+function closeChangelogModal() {
+  document.getElementById("changelog-overlay")?.classList.add("hidden");
+}
+
+document.getElementById("update-banner-open")?.addEventListener("click", openChangelogModal);
+document.getElementById("update-banner-close")?.addEventListener("click", () => {
+  markReleaseSeen();
+  document.getElementById("update-banner")?.classList.add("hidden");
+});
+document.getElementById("changelog-open-btn")?.addEventListener("click", () => {
+  closeSettingsDrawer();
+  openChangelogModal();
+});
+document.getElementById("changelog-close")?.addEventListener("click", closeChangelogModal);
+document.getElementById("changelog-overlay")?.addEventListener("click", (e) => {
+  if (e.target.id === "changelog-overlay") closeChangelogModal();
+});
+initUpdateNotice();
 
 async function loadSettings() {
   const [settings, buildInfo] = await Promise.all([api("/api/settings"), api("/api/build-info")]);
@@ -2690,9 +2852,8 @@ async function loadSettings() {
   document.getElementById("setting-extra-count").value = settings.extra_count || 5;
   document.getElementById("setting-exam-date").value = settings.exam_target_date || "";
   renderBookTargetInputs(await ensureBooks().catch(() => []));
-  const d = new Date(buildInfo.lastUpdated);
   document.getElementById("settings-last-updated").textContent =
-    `最終更新: ${isNaN(d) ? buildInfo.lastUpdated : d.toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}`;
+    `Last updated: ${formatBuildTime(buildInfo.lastUpdated)}`;
 }
 
 document.getElementById("settings-form").addEventListener("submit", async (e) => {
@@ -2976,6 +3137,11 @@ document.addEventListener("keydown", (e) => {
 
 // 開いているパネル(手前にあるものから順)を1つ閉じる。閉じたらtrue
 function closeTopPanel() {
+  const changelog = document.getElementById("changelog-overlay");
+  if (changelog && !changelog.classList.contains("hidden")) {
+    closeChangelogModal();
+    return true;
+  }
   const help = document.getElementById("shortcut-help");
   if (!help.classList.contains("hidden")) {
     help.classList.add("hidden");
@@ -2997,7 +3163,9 @@ function closeTopPanel() {
 }
 
 function anyPanelOpen() {
+  const changelog = document.getElementById("changelog-overlay");
   return (
+    (changelog && !changelog.classList.contains("hidden")) ||
     !document.getElementById("shortcut-help").classList.contains("hidden") ||
     !document.getElementById("onboarding-overlay").classList.contains("hidden") ||
     starredDrawer.classList.contains("open") ||

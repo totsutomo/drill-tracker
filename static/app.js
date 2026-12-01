@@ -73,7 +73,7 @@ function renderStarredRow(p) {
   header.className = "note-card-header";
   const meta = document.createElement("div");
   meta.className = "note-meta";
-  meta.textContent = [`${p.book_title || ""} ${p.section_name || ""} #${p.number}`, p.unit_name]
+  meta.textContent = [`${p.book_title || ""} ${p.section_name || ""} ${formatProblemNumber(p.number, p.title)}`, p.unit_name]
     .filter(Boolean)
     .join(" ・ ");
   const unstarBtn = document.createElement("button");
@@ -605,7 +605,7 @@ function renderTodayRow(problem) {
   info.className = "problem-info tappable";
   const num = document.createElement("div");
   num.className = "p-num";
-  num.textContent = `${problem.book_title || ""} ${problem.section_name || ""} #${problem.number}`;
+  num.textContent = `${problem.book_title || ""} ${problem.section_name || ""} ${formatProblemNumber(problem.number, problem.title)}`;
   const meta = document.createElement("div");
   meta.className = "p-meta";
   const metaBits = [];
@@ -866,7 +866,7 @@ function renderTodayDoneRow(a) {
   info.className = "problem-info tappable";
   const num = document.createElement("div");
   num.className = "p-num";
-  num.textContent = `${a.book_title || ""} ${a.section_name || ""} #${a.number}`;
+  num.textContent = `${a.book_title || ""} ${a.section_name || ""} ${formatProblemNumber(a.number, a.title)}`;
   const meta = document.createElement("div");
   meta.className = "p-meta";
   const bits = [a.unit_name || ""];
@@ -1068,7 +1068,7 @@ function renderHistoryRow(a) {
   info.className = "problem-info tappable";
   const num = document.createElement("div");
   num.className = "p-num";
-  num.textContent = `${a.book_title || ""} ${a.section_name || ""} #${a.number}`;
+  num.textContent = `${a.book_title || ""} ${a.section_name || ""} ${formatProblemNumber(a.number, a.title)}`;
   const meta = document.createElement("div");
   meta.className = "p-meta";
   const bits = [a.unit_name || ""];
@@ -1113,7 +1113,7 @@ let rateModalCtx = null;
 function openRateModal(problem, { onSubmit } = {}) {
   rateModalCtx = { problem, onSubmit, rating: null, mistakeType: null };
   document.getElementById("rate-modal-title").textContent =
-    `${problem.book_title || ""} #${problem.number} を評価`;
+    `${problem.book_title || ""} ${formatProblemNumber(problem.number, problem.title)} を評価`;
   const btnWrap = document.getElementById("rate-modal-buttons");
   btnWrap.innerHTML = "";
   for (let r = 1; r <= 5; r++) {
@@ -1203,7 +1203,13 @@ document.getElementById("rate-modal-submit").addEventListener("click", async () 
 // ---------- 本棚タブ ----------
 
 function shortBookTitle(title) {
-  return (title || "").replace(/^青チャート\s*/, "");
+  return (title || "")
+    .replace(/^青チャート\s*/, "")
+    .replace(/^文系の数学\s*実戦力向上編$/, "文系数学 実戦");
+}
+
+function formatProblemNumber(number, title) {
+  return title ? `#${number} ${title}` : `#${number}`;
 }
 
 // 本のチップ(本棚・統計で共通)。activeIdがnullで includeAll の時は「全体」を選択中にする
@@ -1472,7 +1478,7 @@ function renderBookshelfRow(problem, book) {
   info.className = "problem-info tappable";
   const num = document.createElement("div");
   num.className = "p-num";
-  num.textContent = `#${problem.number}`;
+  num.textContent = formatProblemNumber(problem.number, problem.title);
   const meta = document.createElement("div");
   meta.className = "p-meta";
   meta.textContent = problem.srs_last_rating
@@ -1936,7 +1942,7 @@ function renderNoteCard(note) {
   const meta = document.createElement("div");
   meta.className = "note-meta";
   const parts = [note.noted_at];
-  if (note.book_title) parts.push(`${note.book_title} #${note.problem_number}`);
+  if (note.book_title) parts.push(`${note.book_title} ${formatProblemNumber(note.problem_number, note.problem_title)}`);
   if (note.unit_name) parts.push(note.unit_name);
   meta.textContent = parts.join(" ・ ");
   const actions = document.createElement("div");
@@ -2658,7 +2664,7 @@ function renderStatsWeak(d) {
     badge.style.background = `var(--rate-${p.srs_last_rating})`;
     badge.textContent = p.srs_last_rating;
     const text = document.createElement("span");
-    text.textContent = `${shortBookTitle(p.book_title)} #${p.number} ${p.unit_name || ""}`;
+    text.textContent = `${shortBookTitle(p.book_title)} ${formatProblemNumber(p.number, p.title)} ${p.unit_name || ""}`.trim();
     name.append(badge, text);
     const due = document.createElement("span");
     due.className = "weak-due";
@@ -2715,6 +2721,15 @@ function renderHeatmap(data) {
 // ---------- 設定タブ & APP INFO(更新履歴・アップデートバナー、2026-11-20追加) ----------
 
 const RELEASES = [
+  {
+    id: "2026-12-01",
+    date: "01/12/2026",
+    title: "文系の数学 実戦力向上編を追加・問題タイトル表示",
+    items: [
+      "新しい参考書「文系の数学 実戦力向上編」(本編90問・演習問題110問、計200問)を本棚と復習キューに追加しました",
+      "問題ごとのテーマ名を持つ参考書向けに、本棚・今日タブ・履歴・苦手一覧で「#番号 テーマ名」を表示できるようにしました",
+    ],
+  },
   {
     id: "2026-11-20",
     date: "20/11/2026",

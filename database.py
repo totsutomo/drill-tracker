@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS problems (
     unit_id INTEGER NOT NULL REFERENCES units(id),
     section_id INTEGER NOT NULL REFERENCES sections(id),
     number INTEGER NOT NULL,
+    title TEXT,
     catalog_order INTEGER NOT NULL,
     retired_at TEXT,
     starred_at TEXT,
@@ -280,6 +281,8 @@ def _migrate(conn):
     cols = {row[1] for row in conn.execute("PRAGMA table_info(problems)").fetchall()}
     if "starred_at" not in cols:
         conn.execute("ALTER TABLE problems ADD COLUMN starred_at TEXT")
+    if "title" not in cols:
+        conn.execute("ALTER TABLE problems ADD COLUMN title TEXT")
     needs_srs_recompute = False
     if "srs_min_rating" not in cols:
         conn.execute("ALTER TABLE problems ADD COLUMN srs_min_rating INTEGER")

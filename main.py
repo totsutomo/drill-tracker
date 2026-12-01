@@ -733,7 +733,7 @@ def list_notes(
             f"""
             SELECT a.id AS id, 'attempt' AS kind, a.local_date AS noted_at, a.memo AS summary,
                    a.mistake_type AS mistake_type, u.name AS unit_name, b.title AS book_title,
-                   p.number AS problem_number, b.id AS book_id
+                   p.number AS problem_number, p.title AS problem_title, b.id AS book_id
             FROM attempts a
             JOIN problems p ON a.problem_id = p.id
             JOIN units u ON p.unit_id = u.id
@@ -769,7 +769,7 @@ def list_notes(
             conn.execute(
                 f"""
                 SELECT id, 'standalone' AS kind, noted_at, summary, mistake_type, unit_name,
-                       NULL AS book_title, NULL AS problem_number, NULL AS book_id
+                       NULL AS book_title, NULL AS problem_number, NULL AS problem_title, NULL AS book_id
                 FROM standalone_notes
                 {where}
                 """,
@@ -987,7 +987,7 @@ def stats_detail(date: str, book_id: Optional[int] = None):
     conn = get_connection()
     problems = rows_to_dicts(
         conn.execute(
-            "SELECT p.id, p.number, p.retired_at, p.starred_at, p.srs_last_rating, p.srs_next_due_date, "
+            "SELECT p.id, p.number, p.title, p.retired_at, p.starred_at, p.srs_last_rating, p.srs_next_due_date, "
             "b.id AS book_id, b.title AS book_title, s.name AS section_name, "
             "c.id AS chapter_id, c.number AS chapter_number, c.name AS chapter_name, u.name AS unit_name, "
             "b.first_pass_target AS book_target, "
@@ -1091,7 +1091,7 @@ def stats_detail(date: str, book_id: Optional[int] = None):
         "progress": list(groups.values()),
         "weak_total": len(weak),
         "weak": [
-            {k: p[k] for k in ("id", "number", "book_id", "book_title", "section_name", "chapter_id",
+            {k: p[k] for k in ("id", "number", "title", "book_id", "book_title", "section_name", "chapter_id",
                                "unit_name", "srs_last_rating", "srs_next_due_date")}
             for p in weak[:30]
         ],

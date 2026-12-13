@@ -309,7 +309,7 @@ def list_starred_problems():
     rows = rows_to_dicts(
         conn.execute(
             "SELECT p.*, b.id AS book_id, b.title AS book_title, s.name AS section_name, "
-            "c.name AS chapter_name, u.name AS unit_name "
+            "c.id AS chapter_id, c.name AS chapter_name, u.name AS unit_name "
             "FROM problems p "
             "JOIN sections s ON p.section_id = s.id "
             "JOIN books b ON s.book_id = b.id "
@@ -326,7 +326,10 @@ def list_starred_problems():
 @app.get("/api/problems/{problem_id}")
 def get_problem(problem_id: int):
     conn = get_connection()
-    cur = conn.execute("SELECT * FROM problems WHERE id = ?", (problem_id,))
+    cur = conn.execute(
+        f"SELECT {PROBLEM_DISPLAY_COLS} FROM problems p {PROBLEM_DISPLAY_JOINS} WHERE p.id = ?",
+        (problem_id,),
+    )
     problem = row_to_dict(cur, cur.fetchone())
     if problem is None:
         conn.close()
@@ -558,7 +561,7 @@ def toggle_star(problem_id: int):
 
 PROBLEM_DISPLAY_COLS = (
     "p.*, b.id AS book_id, b.title AS book_title, s.name AS section_name, "
-    "c.name AS chapter_name, u.name AS unit_name"
+    "c.id AS chapter_id, c.name AS chapter_name, u.name AS unit_name"
 )
 PROBLEM_DISPLAY_JOINS = (
     "JOIN sections s ON p.section_id = s.id "
@@ -733,7 +736,7 @@ def list_notes(
             f"""
             SELECT a.id AS id, 'attempt' AS kind, a.local_date AS noted_at, a.memo AS summary,
                    a.mistake_type AS mistake_type, u.name AS unit_name, b.title AS book_title,
-                   p.number AS problem_number, p.title AS problem_title, b.id AS book_id
+                   p.id AS problem_id, p.number AS problem_number, p.title AS problem_title, b.id AS book_id
             FROM attempts a
             JOIN problems p ON a.problem_id = p.id
             JOIN units u ON p.unit_id = u.id
@@ -769,7 +772,7 @@ def list_notes(
             conn.execute(
                 f"""
                 SELECT id, 'standalone' AS kind, noted_at, summary, mistake_type, unit_name,
-                       NULL AS book_title, NULL AS problem_number, NULL AS problem_title, NULL AS book_id
+                       NULL AS book_title, NULL AS problem_id, NULL AS problem_number, NULL AS problem_title, NULL AS book_id
                 FROM standalone_notes
                 {where}
                 """,

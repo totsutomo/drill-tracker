@@ -72,10 +72,12 @@ function renderStarredRow(p) {
   const header = document.createElement("div");
   header.className = "note-card-header";
   const meta = document.createElement("div");
-  meta.className = "note-meta";
+  meta.className = "note-meta starred-card-body";
   meta.textContent = [`${p.book_title || ""} ${p.section_name || ""} ${formatProblemNumber(p.number, p.title)}`, p.unit_name]
     .filter(Boolean)
     .join(" ・ ");
+  const openDetail = () => openProblemDetail(p.id, { seedProblem: p });
+  meta.addEventListener("click", openDetail);
   const unstarBtn = document.createElement("button");
   unstarBtn.type = "button";
   unstarBtn.className = "note-delete-btn";
@@ -85,13 +87,13 @@ function renderStarredRow(p) {
     // 2026-09-16: 楽観的更新に統一。先にカードを消し、失敗したら丸ごと読み直す
     // (このドロワーは★が付いた問題しか出さない一覧なので、個別revertより読み直しの方が単純)。
     card.remove();
-    delete state.catalogCache[p.book_id];
     document.getElementById("starred-empty").classList.toggle(
       "hidden",
       document.getElementById("starred-list").children.length > 0
     );
     try {
       await api(`/api/problems/${p.id}/star`, { method: "POST" });
+      syncProblemAcrossViews(p.id, { starChanged: true, starred: false });
     } catch (err) {
       showToast("解除に失敗しました");
       loadStarredList();
@@ -100,10 +102,11 @@ function renderStarredRow(p) {
   header.appendChild(meta);
   header.appendChild(unstarBtn);
   const summary = document.createElement("div");
-  summary.className = "note-summary";
+  summary.className = "note-summary starred-card-body";
   summary.textContent = p.srs_last_rating
     ? `評価${p.srs_last_rating} / ${p.srs_graduated || !p.srs_next_due_date ? "卒業" : `次回 ${p.srs_next_due_date}`}`
     : "未着手";
+  summary.addEventListener("click", openDetail);
   card.appendChild(header);
   card.appendChild(summary);
   return card;
@@ -762,7 +765,7 @@ function formatSrsMeta(rating, nextDue, graduated, count, minRating = null, pend
   const times = count ? `${count}回 / ` : "";
   const minBit = minRating != null && minRating < rating ? `(過去最低${minRating}) ` : "";
   const dueBit = graduated || !nextDue ? "卒業" : `次回 ${nextDue}`;
-  return `${prefix}${times}評価${rating} ${minBit}/ ${dueBit}(タップで履歴)`;
+  return `${prefix}${times}評価${rating} ${minBit}/ ${dueBit}(タップで詳細)`;
 }
 
 // ---------- アイコン(絵文字を使わず、アプリのトーンに合わせた線画SVGを共通定義) ----------
@@ -1011,9 +1014,6 @@ function renderTodayRow(problem) {
   row.className = "problem-row problem-row-rate";
   row.dataset.problemId = problem.id;
 
-  const historyPanel = document.createElement("div");
-  historyPanel.className = "problem-history hidden";
-
   const info = document.createElement("div");
   info.className = "problem-info tappable";
   const num = document.createElement("div");
@@ -1033,9 +1033,7 @@ function renderTodayRow(problem) {
   meta.textContent = metaBits.join(" ・ ");
   info.appendChild(num);
   info.appendChild(meta);
-  // 本棚タブの履歴パネルをそのまま流用(過去の評価履歴を見たいだけで、
-  // metaに表示中の単元名を上書きされたくないのでmetaElはnullで渡す)。
-  info.addEventListener("click", () => toggleProblemHistory(problem.id, historyPanel, null));
+  info.addEventListener("click", () => openProblemDetail(problem.id, { seedProblem: problem }));
 
   const btnWrap = document.createElement("div");
   btnWrap.className = "rate-buttons-inline";
@@ -1054,14 +1052,16 @@ function renderTodayRow(problem) {
   memoBtn.title = "メモを付けて記録";
   memoBtn.addEventListener("click", () => openRateModal(problem, { onSubmit: submitTodayFromModal }));
 
-  const starBtn = createStarButton(problem, syncTodayCache);
+  const starBtn = createStarButton(problem, () => {
+    syncTodayCache();
+    syncProblemAcrossViews(problem.id, { starChanged: true, starred: !!problem.starred_at, skipToday: true });
+  });
 
   row.appendChild(info);
   row.appendChild(btnWrap);
   row.appendChild(memoBtn);
   row.appendChild(starBtn);
   wrap.appendChild(row);
-  wrap.appendChild(historyPanel);
   return wrap;
 }
 
@@ -1298,9 +1298,6 @@ function renderTodayDoneRow(a) {
   const row = document.createElement("div");
   row.className = "problem-row today-done-row";
 
-  const editPanel = document.createElement("div");
-  editPanel.className = "problem-history hidden";
-
   const info = document.createElement("div");
   info.className = "problem-info tappable";
   const num = document.createElement("div");
@@ -1314,7 +1311,15 @@ function renderTodayDoneRow(a) {
   meta.textContent = bits.filter(Boolean).join(" ・ ");
   info.appendChild(num);
   info.appendChild(meta);
-  info.addEventListener("click", () => toggleTodayDoneEdit(a, editPanel));
+  // 共通の問題詳細シートを開く(今日評価した記録を最初から編集展開した状態で開く)
+  info.addEventListener("click", () =>
+    openProblemDetail(a.id, {
+      seedProblem: a,
+      editAttemptId: a.attempt_id,
+      editClientAttemptId: a.client_attempt_id,
+      editLatest: true,
+    })
+  );
 
   const badge = document.createElement("span");
   badge.className = "history-badge today-done-badge";
@@ -1332,154 +1337,7 @@ function renderTodayDoneRow(a) {
   }
   row.appendChild(badge);
   wrap.appendChild(row);
-  wrap.appendChild(editPanel);
   return wrap;
-}
-
-// 済み行をタップすると開く編集パネル(2026-09-16追加、とっつー要望: 済みセクションで
-// 評価を直し忘れやメモの付け足しをしたいのに別タブに行かないとできなかった)。
-// 新規APIは作らず、本棚タブの評価修正(削除→付け直し、main.pyのrecompute_problem_srsで
-// SRS自動再計算)とメモタブのインライン編集(PUT /api/attempts/{id}/memo)をそのまま流用する。
-function toggleTodayDoneEdit(a, panelEl) {
-  if (!panelEl.classList.contains("hidden")) {
-    panelEl.classList.add("hidden");
-    return;
-  }
-  panelEl.classList.remove("hidden");
-  renderTodayDoneEditPanel(a, panelEl);
-}
-
-function renderTodayDoneEditPanel(a, panelEl) {
-  panelEl.innerHTML = "";
-
-  const btnWrap = document.createElement("div");
-  btnWrap.className = "rate-buttons-inline";
-  for (let r = 1; r <= 5; r++) {
-    const btn = document.createElement("button");
-    btn.className = "rate-btn";
-    btn.dataset.rating = String(r);
-    btn.textContent = String(r);
-    btn.title = RATING_LABELS[r];
-    if (r === a.rating) btn.style.outline = "2px solid #fff";
-    btn.addEventListener("click", () => changeTodayDoneRating(a, r, panelEl));
-    btnWrap.appendChild(btn);
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.className = "note-edit-textarea";
-  textarea.placeholder = "メモを追加・編集";
-  textarea.value = a.memo || "";
-
-  const actions = document.createElement("div");
-  actions.className = "note-edit-actions";
-  const saveBtn = document.createElement("button");
-  saveBtn.type = "button";
-  saveBtn.className = "note-edit-save";
-  saveBtn.textContent = "メモを保存";
-  const save = () => saveTodayDoneMemo(a, textarea.value.trim(), panelEl);
-  saveBtn.addEventListener("click", save);
-  bindEnterToSave(textarea, save);
-  actions.appendChild(saveBtn);
-
-  panelEl.appendChild(btnWrap);
-  panelEl.appendChild(buildEditMistakeChips(a.mistake_type, (mt) => changeTodayDoneMistake(a, mt)));
-  panelEl.appendChild(textarea);
-  panelEl.appendChild(actions);
-}
-
-// 評価ボタンの並び順定義(1〜5)そのものを流用しているため、番号自体は変わらない。
-// mistake_typeは評価に関わらず維持する(2026-09-23、既存の評価モーダルと同じ方針に統一)。
-// 2026-09-16: 楽観的更新に統一する方針のため、先にaを書き換えて再描画してから
-// 裏でDELETE→POSTを送る(失敗時だけ元に戻す)。ここは「既存の評価を書き換える」操作で
-// 「追加前のstreak」を復元できないため、本棚の新規評価ボタンと違って次回予定日の
-// プレビュー計算はしない(済みセクション自体にも次回予定日は表示していない)。
-async function changeTodayDoneRating(a, newRating, panelEl) {
-  if (newRating === a.rating) return;
-  const target = resolveAttemptTarget(a);
-  if (target.mode === "pending") {
-    updatePendingAttempt(target.clientAttemptId, { rating: newRating });
-    a.rating = newRating;
-    renderTodayDoneSection();
-    showToast("仮保存の評価を更新しました");
-    return;
-  }
-  if (target.mode === "none") {
-    showToast("送信完了を待ってから変更してください");
-    return;
-  }
-  const prev = { attempt_id: a.attempt_id, rating: a.rating, mistake_type: a.mistake_type, created_at: a.created_at };
-  a.rating = newRating;
-  renderTodayDoneSection();
-  try {
-    await api(`/api/attempts/${target.id}/rating`, {
-      method: "PUT",
-      body: JSON.stringify({ rating: newRating, mistake_type: a.mistake_type }),
-    });
-    syncTodayCache();
-    showToast("評価を更新しました");
-  } catch (err) {
-    Object.assign(a, prev);
-    renderTodayDoneSection();
-    showToast("更新に失敗しました。もう一度お試しください");
-  }
-}
-
-// ミスタイプだけの変更は削除→付け直しではなくPUT /api/attempts/{id}/rating(評価は据え置き)で済ませる。
-async function changeTodayDoneMistake(a, mistakeType) {
-  const target = resolveAttemptTarget(a);
-  if (target.mode === "pending") {
-    updatePendingAttempt(target.clientAttemptId, { mistake_type: mistakeType });
-    a.mistake_type = mistakeType;
-    renderTodayDoneSection();
-    showToast("仮保存のミスタイプを更新しました");
-    return;
-  }
-  if (target.mode === "none") {
-    showToast("送信完了を待ってから変更してください");
-    return;
-  }
-  const prevMistake = a.mistake_type;
-  a.mistake_type = mistakeType;
-  renderTodayDoneSection();
-  try {
-    await api(`/api/attempts/${target.id}/rating`, {
-      method: "PUT",
-      body: JSON.stringify({ rating: a.rating, mistake_type: mistakeType }),
-    });
-    syncTodayCache();
-    showToast("ミスタイプを更新しました");
-  } catch (err) {
-    a.mistake_type = prevMistake;
-    renderTodayDoneSection();
-    showToast("更新に失敗しました。もう一度お試しください");
-  }
-}
-
-async function saveTodayDoneMemo(a, memo, panelEl) {
-  const target = resolveAttemptTarget(a);
-  if (target.mode === "pending") {
-    updatePendingAttempt(target.clientAttemptId, { memo });
-    a.memo = memo || null;
-    renderTodayDoneSection();
-    showToast("仮保存のメモを保存しました");
-    return;
-  }
-  if (target.mode === "none") {
-    showToast("送信完了を待ってから保存してください");
-    return;
-  }
-  const prevMemo = a.memo;
-  a.memo = memo || null;
-  renderTodayDoneSection();
-  try {
-    await api(`/api/attempts/${target.id}/memo`, { method: "PUT", body: JSON.stringify({ memo }) });
-    syncTodayCache();
-    showToast("メモを保存しました");
-  } catch (err) {
-    a.memo = prevMemo;
-    renderTodayDoneSection();
-    showToast("保存に失敗しました。もう一度お試しください");
-  }
 }
 
 // ---------- 今日タブ: 過去日の履歴閲覧(2026-09-24追加) ----------
@@ -1565,9 +1423,6 @@ function renderHistoryRow(a) {
   const row = document.createElement("div");
   row.className = "problem-row";
 
-  const historyPanel = document.createElement("div");
-  historyPanel.className = "problem-history hidden";
-
   const info = document.createElement("div");
   info.className = "problem-info tappable";
   const num = document.createElement("div");
@@ -1581,7 +1436,13 @@ function renderHistoryRow(a) {
   meta.textContent = bits.filter(Boolean).join(" ・ ");
   info.appendChild(num);
   info.appendChild(meta);
-  info.addEventListener("click", () => toggleProblemHistory(a.id, historyPanel, null));
+  info.addEventListener("click", () =>
+    openProblemDetail(a.id, {
+      seedProblem: a,
+      editAttemptId: a.attempt_id,
+      editClientAttemptId: a.client_attempt_id,
+    })
+  );
 
   const badge = document.createElement("span");
   badge.className = "history-badge today-done-badge";
@@ -1592,7 +1453,6 @@ function renderHistoryRow(a) {
   row.appendChild(info);
   row.appendChild(badge);
   wrap.appendChild(row);
-  wrap.appendChild(historyPanel);
   return wrap;
 }
 
@@ -1962,7 +1822,7 @@ function renderCatalog(book) {
 
         const list = document.createElement("div");
         list.className = "problem-list";
-        (unit.problems || []).forEach((p) => list.appendChild(renderBookshelfRow(p, book)));
+        (unit.problems || []).forEach((p) => list.appendChild(renderBookshelfRow(p, book, section, chapter, unit)));
         unitBlock.appendChild(list);
         body.appendChild(unitBlock);
       });
@@ -1975,16 +1835,13 @@ function renderCatalog(book) {
   refreshBookshelfSummary();
 }
 
-function renderBookshelfRow(problem, book) {
+function renderBookshelfRow(problem, book, section, chapter, unit) {
   const wrap = document.createElement("div");
   wrap.className = "problem-row-wrap";
 
   const row = document.createElement("div");
   row.className = "problem-row problem-row-rate problem-row-book" + (problem.retired_at ? " retired" : "");
   row.dataset.problemId = problem.id;
-
-  const historyPanel = document.createElement("div");
-  historyPanel.className = "problem-history hidden";
 
   const info = document.createElement("div");
   info.className = "problem-info tappable";
@@ -2005,9 +1862,21 @@ function renderBookshelfRow(problem, book) {
     : "未着手";
   info.appendChild(num);
   info.appendChild(meta);
-  info.addEventListener("click", () => toggleProblemHistory(problem.id, historyPanel, meta));
 
-  const namedProblem = { ...problem, book_id: book.id, book_title: book.title };
+  const namedProblem = {
+    ...problem,
+    book_id: book.id,
+    book_title: book.title,
+    section_name: section?.name || "",
+    chapter_id: chapter?.id ?? null,
+    chapter_name: chapter?.name || "",
+    unit_name: unit?.name || "",
+  };
+  info.addEventListener("click", () =>
+    openProblemDetail(problem.id, {
+      seedProblem: { ...namedProblem, ...problem },
+    })
+  );
 
   // 新規評価1件ぶんのSRS見込みをその場で計算してmeta表示・problemのローカル状態を即座に
   // 書き換える(2026-09-16、楽観的更新に統一する方針)。previewSrsNextDueは「追加前のstreak」
@@ -2162,7 +2031,10 @@ function renderBookshelfRow(problem, book) {
     openRateModal(namedProblem, { onSubmit: (p, rating, opts) => recordFromBookshelf(rating, opts) })
   );
 
-  const starBtn = createStarButton(problem, () => syncCatalogCache(book.id));
+  const starBtn = createStarButton(problem, () => {
+    syncCatalogCache(book.id);
+    syncProblemAcrossViews(problem.id, { starChanged: true, starred: !!problem.starred_at, skipBookshelf: true });
+  });
 
   const retireBtn = document.createElement("button");
   retireBtn.className = "retire-btn retire-toggle" + (problem.retired_at ? " active" : "");
@@ -2177,6 +2049,7 @@ function renderBookshelfRow(problem, book) {
     try {
       await api(`/api/problems/${problem.id}/retire`, { method: "POST" });
       syncCatalogCache(book.id);
+      syncProblemAcrossViews(problem.id, { retireChanged: true, retired: !wasRetired, skipBookshelf: true });
     } catch (err) {
       problem.retired_at = wasRetired ? "now" : null;
       retireBtn.classList.toggle("active", wasRetired);
@@ -2196,45 +2069,55 @@ function renderBookshelfRow(problem, book) {
   row.appendChild(starBtn);
   row.appendChild(retireBtn);
   wrap.appendChild(row);
-  wrap.appendChild(historyPanel);
   return wrap;
 }
 
-// 問題ごとの過去の評価履歴(見る/直す/取り消す用)。
-// 削除はDELETE /api/attempts/{id}(サーバー側でSRS状態を自動再計算する、main.pyの
-// recompute_problem_srs)をそのまま使う。評価の書き換えは2026-09-16追加のPUT
-// /api/attempts/{id}/ratingを使う(local_dateは変えない。削除→付け直しだと
-// 過去日の記録が今日の日付に化けてしまうため、日付を変えない専用APIにした)。
-async function toggleProblemHistory(problemId, panelEl, metaEl) {
-  if (!panelEl.classList.contains("hidden")) {
-    panelEl.classList.add("hidden");
-    return;
-  }
-  panelEl.classList.remove("hidden");
-  panelEl.innerHTML = "<p class='meta'>読み込み中...</p>";
-  await refreshProblemHistory(problemId, panelEl, metaEl);
+// ---------- 共通「問題詳細シート」(2026-12-13、全画面で統一した操作を提供) ----------
+// 今日(未評価・済み・過去日) / 本棚 / メモ / 統計(苦手) / ★ドロワーのどこから問題名を
+// タップしても同じシートを開き、同じ編集・削除・★・もう出さない・本棚ジャンプを提供する。
+// 編集パネルは評価・ミスタイプ変更時も閉じず、書きかけのメモ(draftMemos)を保持する。
+// 更新時はsyncProblemAcrossViewsで全タブの状態・キャッシュへ一括反映する。
+
+const ICON_BOOK_JUMP =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>' +
+  '<path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>';
+
+const detailState = {
+  open: false,
+  problemId: null,
+  detail: null,
+  loading: false,
+  offlineNoCache: false,
+  editingKey: null,
+  draftMemos: {},
+  loadSeq: 0,
+};
+
+function attemptKeyOf(a) {
+  if (!a) return "";
+  if (a.id != null) return `id:${a.id}`;
+  if (a.attempt_id != null) return `id:${a.attempt_id}`;
+  if (a.client_attempt_id) return `cid:${a.client_attempt_id}`;
+  return `ts:${a.created_at || ""}:${a.rating}`;
 }
 
-async function refreshProblemHistory(problemId, panelEl, metaEl) {
-  const path = `/api/problems/${problemId}`;
-  let detail = null;
-  try {
-    detail = await api(path);
-  } catch (err) {
-    detail = await cacheGet(path);
-  }
-  const pendingList = pendingForProblem(problemId);
-  if (!detail) {
-    if (pendingList.length === 0) {
-      panelEl.innerHTML = "<p class='meta'>オフラインのため履歴を読み込めません。</p>";
-      return;
-    }
-    detail = { id: problemId, attempts: [] };
-  }
-  const baseAttempts = Array.isArray(detail.attempts) ? detail.attempts.slice() : [];
+function mergeProblemDetailWithPending(problemId, rawDetail, seedProblem = null) {
+  const base = rawDetail ? { ...rawDetail } : seedProblem ? { ...seedProblem, id: problemId } : { id: problemId };
+  const baseAttempts = Array.isArray(rawDetail?.attempts) ? rawDetail.attempts.slice() : [];
   const existingCids = new Set(baseAttempts.map((x) => x.client_attempt_id).filter(Boolean));
+  const pendingList = pendingForProblem(problemId);
+
+  let srsLast = base.srs_last_rating ?? null;
+  let srsMin = base.srs_min_rating ?? base.srs_last_rating ?? null;
+  let srsDue = base.srs_next_due_date ?? null;
+  let srsStreak = base.srs_streak || 0;
+  let srsGrad = base.srs_graduated ? 1 : 0;
+
+  let addedPending = 0;
   for (const item of pendingList) {
     if (existingCids.has(item.client_attempt_id)) continue;
+    existingCids.add(item.client_attempt_id);
     baseAttempts.push({
       id: null,
       client_attempt_id: item.client_attempt_id,
@@ -2246,29 +2129,779 @@ async function refreshProblemHistory(problemId, panelEl, metaEl) {
       created_at: item.created_at,
       pending: true,
     });
+    const preview = previewSrsNextDue(srsStreak, item.rating, item.local_date, srsMin);
+    srsLast = item.rating;
+    srsMin = preview.minRating;
+    srsDue = preview.nextDue;
+    srsStreak = preview.streak;
+    srsGrad = preview.graduated ? 1 : 0;
+    addedPending++;
   }
-  const mergedDetail = { ...detail, attempts: baseAttempts };
-  if (metaEl && detail.srs_last_rating != null && pendingList.length === 0) {
-    metaEl.textContent = formatSrsMeta(
-      detail.srs_last_rating,
-      detail.srs_next_due_date,
-      detail.srs_graduated,
-      baseAttempts.length,
-      detail.srs_min_rating
-    );
-  }
-  renderProblemHistory(panelEl, mergedDetail, metaEl);
+
+  return {
+    ...base,
+    id: problemId,
+    srs_last_rating: srsLast,
+    srs_min_rating: srsMin,
+    srs_next_due_date: srsDue,
+    srs_streak: srsStreak,
+    srs_graduated: srsGrad,
+    attempt_count: baseAttempts.length,
+    _hasPending: pendingList.length > 0,
+    attempts: baseAttempts,
+    _hasServerDetail: !!rawDetail || addedPending > 0,
+  };
 }
 
-// 履歴の評価修正・削除は既存の記録を書き換える操作で「追加前のstreak」を復元できないため、
-// 次回予定日の正確なプレビュー計算はできない(本棚の新規評価ボタンと違う制約、
-// previewSrsNextDueの注記を参照)。楽観的更新はするが、外側のmeta行(次回予定日)だけは
-// 裏で問題を取り直して追いかけて直す(失敗しても静かに諦める。次に開けば直る表示専用の値なので)。
+async function fetchProblemDetailMerged(problemId, seedProblem = null) {
+  const path = `/api/problems/${problemId}`;
+  let raw = null;
+  try {
+    raw = await api(path);
+  } catch (err) {
+    raw = await cacheGet(path);
+  }
+  return {
+    merged: mergeProblemDetailWithPending(problemId, raw, seedProblem),
+    offlineNoCache: !raw && pendingForProblem(problemId).length === 0,
+  };
+}
+
+function closeProblemDetail() {
+  document.getElementById("problem-detail-overlay")?.classList.add("hidden");
+  detailState.open = false;
+  detailState.editingKey = null;
+  detailState.draftMemos = {};
+}
+
+document.getElementById("detail-close")?.addEventListener("click", closeProblemDetail);
+document.getElementById("problem-detail-overlay")?.addEventListener("click", (e) => {
+  if (e.target.id === "problem-detail-overlay") closeProblemDetail();
+});
+
+async function openProblemDetail(
+  problemId,
+  { seedProblem = null, editAttemptId = null, editClientAttemptId = null, editLatest = false } = {}
+) {
+  if (problemId == null) return;
+  const seq = ++detailState.loadSeq;
+  detailState.open = true;
+  detailState.problemId = problemId;
+  detailState.loading = true;
+  detailState.offlineNoCache = false;
+  detailState.draftMemos = {};
+  detailState.editingKey =
+    editAttemptId != null
+      ? `id:${editAttemptId}`
+      : editClientAttemptId
+        ? `cid:${editClientAttemptId}`
+        : null;
+  detailState.detail = mergeProblemDetailWithPending(problemId, null, seedProblem);
+
+  document.getElementById("problem-detail-overlay").classList.remove("hidden");
+  renderProblemDetailSheet();
+
+  const { merged, offlineNoCache } = await fetchProblemDetailMerged(problemId, seedProblem);
+  if (detailState.loadSeq !== seq || !detailState.open) return;
+  detailState.loading = false;
+  detailState.offlineNoCache = offlineNoCache;
+  detailState.detail = merged;
+
+  // editLatest指定でまだ編集対象が決まっていない(またはIDが見つからない)場合は最新1件を展開する
+  const attemptsDesc = (merged.attempts || []).slice().reverse();
+  if (detailState.editingKey && !attemptsDesc.some((a) => attemptKeyOf(a) === detailState.editingKey)) {
+    detailState.editingKey = null;
+  }
+  if (!detailState.editingKey && editLatest && attemptsDesc.length > 0) {
+    detailState.editingKey = attemptKeyOf(attemptsDesc[0]);
+  }
+  renderProblemDetailSheet();
+}
+
+async function reloadOpenProblemDetail() {
+  if (!detailState.open || detailState.problemId == null) return;
+  const pid = detailState.problemId;
+  const seq = ++detailState.loadSeq;
+  const { merged, offlineNoCache } = await fetchProblemDetailMerged(pid, detailState.detail);
+  if (detailState.loadSeq !== seq || !detailState.open || detailState.problemId !== pid) return;
+  detailState.detail = merged;
+  detailState.offlineNoCache = offlineNoCache;
+  renderProblemDetailSheet();
+}
+
+function renderProblemDetailSheet() {
+  const p = detailState.detail;
+  if (!p) return;
+
+  const kickerParts = [p.book_title, p.section_name].filter(Boolean);
+  document.getElementById("detail-kicker").textContent = kickerParts.join(" ・ ");
+  document.getElementById("detail-title").textContent =
+    p.number != null ? formatProblemNumber(p.number, p.title) : "問題の詳細";
+  const unitParts = [p.chapter_name, p.unit_name].filter(Boolean);
+  document.getElementById("detail-unit").textContent = unitParts.join(" ・ ");
+
+  const body = document.getElementById("detail-body");
+  const prevScroll = body.scrollTop;
+  body.innerHTML = "";
+
+  // 1. ステータス帯
+  const strip = document.createElement("div");
+  strip.className = "detail-status-strip";
+  const ratingText =
+    p.srs_last_rating != null
+      ? p.srs_min_rating != null && p.srs_min_rating < p.srs_last_rating
+        ? `評価 ${p.srs_last_rating} / 最低 ${p.srs_min_rating}`
+        : `評価 ${p.srs_last_rating}`
+      : "未着手";
+  const countNum = Array.isArray(p.attempts) && !detailState.loading ? p.attempts.length : p.attempt_count;
+  const countText = countNum != null ? `${countNum} 回` : "-";
+  const dueText =
+    p.srs_last_rating == null
+      ? "-"
+      : p.retired_at
+        ? "除外中"
+        : p.srs_graduated || !p.srs_next_due_date
+          ? "卒業"
+          : p.srs_next_due_date;
+  [
+    ["最新 / 最低", ratingText],
+    ["解いた回数", countText],
+    ["次回予定", dueText],
+  ].forEach(([label, val]) => {
+    const pill = document.createElement("div");
+    pill.className = "detail-stat-pill";
+    const sm = document.createElement("small");
+    sm.textContent = label;
+    const b = document.createElement("b");
+    b.textContent = val;
+    pill.append(sm, b);
+    strip.appendChild(pill);
+  });
+  body.appendChild(strip);
+
+  // 2. クイックアクション行(★重要 / もう出さない / 本棚で見る)
+  const actions = document.createElement("div");
+  actions.className = "detail-action-row";
+
+  const starBtn = document.createElement("button");
+  starBtn.type = "button";
+  starBtn.className = "detail-action-btn" + (p.starred_at ? " star-on" : "");
+  starBtn.innerHTML = `${starIconSvg(!!p.starred_at)}<span>${p.starred_at ? "重要 ON" : "重要"}</span>`;
+  starBtn.addEventListener("click", () => toggleDetailStar(p, starBtn));
+
+  const retireBtn = document.createElement("button");
+  retireBtn.type = "button";
+  retireBtn.className = "detail-action-btn" + (p.retired_at ? " retire-on" : "");
+  retireBtn.innerHTML = `${ICON_RETIRE}<span>${p.retired_at ? "除外を解除" : "もう出さない"}</span>`;
+  retireBtn.addEventListener("click", () => toggleDetailRetire(p, retireBtn));
+
+  const jumpBtn = document.createElement("button");
+  jumpBtn.type = "button";
+  jumpBtn.className = "detail-action-btn jump-btn";
+  jumpBtn.innerHTML = `${ICON_BOOK_JUMP}<span>本棚で見る</span>`;
+  jumpBtn.disabled = p.book_id == null || p.chapter_id == null;
+  jumpBtn.addEventListener("click", () => {
+    if (p.book_id == null || p.chapter_id == null) return;
+    closeProblemDetail();
+    closeStarredDrawer();
+    openProblemInBookshelf(p.book_id, p.chapter_id, p.id);
+  });
+
+  actions.append(starBtn, retireBtn, jumpBtn);
+  body.appendChild(actions);
+
+  // 3. 新しく評価を追加
+  const rateSection = document.createElement("div");
+  rateSection.className = "detail-section";
+  const rateHead = document.createElement("div");
+  rateHead.className = "detail-section-head";
+  rateHead.innerHTML = "<span>新しく評価を追加</span>";
+  const rateRow = document.createElement("div");
+  rateRow.className = "detail-rate-row";
+  for (let r = 1; r <= 5; r++) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "rate-btn";
+    btn.dataset.rating = String(r);
+    btn.textContent = String(r);
+    btn.title = RATING_LABELS[r];
+    btn.addEventListener("click", () => recordFromDetailSheet(p, r));
+    rateRow.appendChild(btn);
+  }
+  const memoRateBtn = document.createElement("button");
+  memoRateBtn.type = "button";
+  memoRateBtn.className = "detail-rate-memo-btn";
+  memoRateBtn.innerHTML = `${ICON_PENCIL}<span>メモ付きで評価</span>`;
+  memoRateBtn.addEventListener("click", () =>
+    openRateModal(p, { onSubmit: (prob, rating, opts) => recordFromDetailSheet(prob, rating, opts) })
+  );
+  rateRow.appendChild(memoRateBtn);
+  rateSection.append(rateHead, rateRow);
+  body.appendChild(rateSection);
+
+  // 4. 評価履歴一覧
+  const histSection = document.createElement("div");
+  histSection.className = "detail-section";
+  const attemptsDesc = (p.attempts || []).slice().reverse();
+  const histHead = document.createElement("div");
+  histHead.className = "detail-section-head";
+  const histTitle = document.createElement("span");
+  histTitle.textContent = detailState.loading ? "評価履歴" : `評価履歴 (${attemptsDesc.length}件)`;
+  histHead.appendChild(histTitle);
+  histSection.appendChild(histHead);
+
+  if (detailState.loading) {
+    const pLoading = document.createElement("p");
+    pLoading.className = "meta";
+    pLoading.style.margin = "4px 0";
+    pLoading.textContent = "読み込み中...";
+    histSection.appendChild(pLoading);
+  } else if (detailState.offlineNoCache) {
+    const pOff = document.createElement("p");
+    pOff.className = "meta";
+    pOff.style.margin = "4px 0";
+    pOff.textContent = "オフラインのため過去の履歴を読み込めません。";
+    histSection.appendChild(pOff);
+  } else if (attemptsDesc.length === 0) {
+    const pEmpty = document.createElement("p");
+    pEmpty.className = "meta";
+    pEmpty.style.margin = "4px 0";
+    pEmpty.textContent = "まだ評価履歴がありません。上のボタンから評価を記録できます。";
+    histSection.appendChild(pEmpty);
+  } else {
+    const list = document.createElement("div");
+    list.className = "detail-history-list";
+    attemptsDesc.forEach((a) => list.appendChild(renderDetailHistoryItem(a, p)));
+    histSection.appendChild(list);
+  }
+  body.appendChild(histSection);
+
+  body.scrollTop = prevScroll;
+}
+
+function renderDetailHistoryItem(a, problem) {
+  const key = attemptKeyOf(a);
+  const isEditing = detailState.editingKey === key;
+
+  const item = document.createElement("div");
+  item.className = "detail-history-item";
+  item.dataset.attemptKey = key;
+
+  const top = document.createElement("div");
+  top.className = "detail-history-top";
+
+  const badge = document.createElement("span");
+  badge.className = "history-badge";
+  badge.style.background = `var(--rate-${a.rating})`;
+  badge.textContent = a.rating;
+
+  const meta = document.createElement("div");
+  meta.className = "detail-history-meta";
+  const dateLine = document.createElement("div");
+  dateLine.appendChild(document.createTextNode(a.local_date || ""));
+  if (a.pending) {
+    const tag = document.createElement("span");
+    tag.className = "detail-tag pending";
+    tag.textContent = "未同期";
+    dateLine.appendChild(tag);
+  } else if (a.local_date === todayStr()) {
+    const tag = document.createElement("span");
+    tag.className = "detail-tag";
+    tag.textContent = "今日";
+    dateLine.appendChild(tag);
+  }
+  if (a.source === "seed") {
+    const tag = document.createElement("span");
+    tag.className = "detail-tag";
+    tag.textContent = "自己申告";
+    dateLine.appendChild(tag);
+  } else if (a.source === "import") {
+    const tag = document.createElement("span");
+    tag.className = "detail-tag";
+    tag.textContent = "移行";
+    dateLine.appendChild(tag);
+  }
+  meta.appendChild(dateLine);
+
+  const subBits = [a.mistake_type, a.memo].filter(Boolean);
+  if (subBits.length > 0) {
+    const sub = document.createElement("span");
+    sub.className = "detail-history-meta-sub";
+    sub.textContent = subBits.join(" ・ ");
+    meta.appendChild(sub);
+  }
+
+  const toggleEdit = () => {
+    detailState.editingKey = isEditing ? null : key;
+    renderProblemDetailSheet();
+  };
+  meta.addEventListener("click", toggleEdit);
+
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "note-delete-btn detail-edit-btn" + (isEditing ? " active" : "");
+  editBtn.setAttribute("aria-label", "この記録を編集");
+  editBtn.innerHTML = ICON_PENCIL;
+  editBtn.addEventListener("click", toggleEdit);
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "note-delete-btn";
+  delBtn.setAttribute("aria-label", "この記録を削除");
+  delBtn.innerHTML = ICON_TRASH;
+  delBtn.addEventListener("click", () => deleteAttemptFromDetail(a, problem));
+
+  top.append(badge, meta, editBtn, delBtn);
+  item.appendChild(top);
+
+  if (isEditing) {
+    const editBox = document.createElement("div");
+    editBox.className = "detail-edit-box";
+
+    const btnWrap = document.createElement("div");
+    btnWrap.className = "rate-buttons-inline";
+    for (let r = 1; r <= 5; r++) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "rate-btn";
+      btn.dataset.rating = String(r);
+      btn.textContent = String(r);
+      btn.title = RATING_LABELS[r];
+      if (r === a.rating) btn.style.outline = "2px solid #fff";
+      btn.addEventListener("click", () => updateDetailAttemptRating(a, problem, r));
+      btnWrap.appendChild(btn);
+    }
+
+    const chips = buildEditMistakeChips(a.mistake_type, (mt) => updateDetailAttemptMistake(a, problem, mt));
+
+    const textarea = document.createElement("textarea");
+    textarea.className = "note-edit-textarea";
+    textarea.placeholder = "メモを追加・編集";
+    textarea.value = key in detailState.draftMemos ? detailState.draftMemos[key] : a.memo || "";
+    textarea.addEventListener("input", () => {
+      detailState.draftMemos[key] = textarea.value;
+    });
+
+    const foot = document.createElement("div");
+    foot.className = "detail-edit-foot";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "note-edit-save";
+    saveBtn.textContent = "メモを保存";
+    const save = () => saveDetailAttemptMemo(a, problem, textarea.value.trim());
+    saveBtn.addEventListener("click", save);
+    bindEnterToSave(textarea, save);
+
+    const inlineDelBtn = document.createElement("button");
+    inlineDelBtn.type = "button";
+    inlineDelBtn.className = "detail-del-inline";
+    inlineDelBtn.innerHTML = `${ICON_TRASH}<span>この記録を削除</span>`;
+    inlineDelBtn.addEventListener("click", () => deleteAttemptFromDetail(a, problem));
+
+    foot.append(saveBtn, inlineDelBtn);
+    editBox.append(btnWrap, chips, textarea, foot);
+    item.appendChild(editBox);
+  }
+
+  return item;
+}
+
+async function toggleDetailStar(problem, btn) {
+  if (btn.disabled) return;
+  const wasStarred = !!problem.starred_at;
+  problem.starred_at = wasStarred ? null : "now";
+  btn.disabled = true;
+  renderProblemDetailSheet();
+  try {
+    await api(`/api/problems/${problem.id}/star`, { method: "POST" });
+    syncProblemAcrossViews(problem.id, { starChanged: true, starred: !wasStarred });
+    showToast(!wasStarred ? "重要マークを付けました" : "重要マークを外しました");
+  } catch (err) {
+    problem.starred_at = wasStarred ? "now" : null;
+    renderProblemDetailSheet();
+    showToast("更新に失敗しました。もう一度お試しください");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function toggleDetailRetire(problem, btn) {
+  if (btn.disabled) return;
+  const wasRetired = !!problem.retired_at;
+  problem.retired_at = wasRetired ? null : "now";
+  btn.disabled = true;
+  renderProblemDetailSheet();
+  try {
+    await api(`/api/problems/${problem.id}/retire`, { method: "POST" });
+    syncProblemAcrossViews(problem.id, { retireChanged: true, retired: !wasRetired });
+    showToast(!wasRetired ? "今後の復習から除外しました" : "除外を解除しました");
+  } catch (err) {
+    problem.retired_at = wasRetired ? "now" : null;
+    renderProblemDetailSheet();
+    showToast("更新に失敗しました。もう一度お試しください");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function recordFromDetailSheet(problem, rating, opts = {}) {
+  const label = `${problem.book_title || ""} #${problem.number}`;
+  const todayEntry = addSolveToTodayState(problem, rating, opts);
+  if (todayEntry) rerenderTodayAfterStateChange();
+  let token = 0;
+  const created = submitAttempt(problem, rating, opts).then(async (res) => {
+    if (res.synced) {
+      if (todayEntry) {
+        todayEntry.attempt_id = res.attempt.id;
+        todayEntry.client_attempt_id = res.attempt.client_attempt_id;
+        todayEntry.pending = false;
+        syncTodayCache();
+      }
+      await reloadOpenProblemDetail();
+      syncProblemAcrossViews(problem.id, { attemptsChanged: true });
+    } else if (res.queued) {
+      if (todayEntry) {
+        todayEntry.pending = true;
+        todayEntry.client_attempt_id = res.pending.client_attempt_id;
+        rerenderTodayAfterStateChange();
+      }
+      await reloadOpenProblemDetail();
+      syncProblemAcrossViews(problem.id, { attemptsChanged: true });
+      if (lastUndo && lastUndo.token === token) {
+        showToast(`${label} を評価${rating}で仮保存（オンライン時に同期）`, {
+          label: "取り消す",
+          onClick: undoLastRating,
+        });
+      }
+    }
+    return res;
+  });
+  const initialMsg = navigator.onLine
+    ? `${label} を評価${rating}で記録`
+    : `${label} を評価${rating}で仮保存（オンライン時に同期）`;
+  token = offerUndo(initialMsg, async () => {
+    if (todayEntry && state.today) {
+      state.today.done_today = (state.today.done_today || []).filter((d) => d !== todayEntry);
+      state.today.solved_today = Math.max(0, state.today.solved_today - 1);
+      if (todayEntry.flippedStreak) {
+        state.today.streak_today_done = false;
+        state.today.streak_days = Math.max(0, state.today.streak_days - 1);
+      }
+      renderToday();
+    }
+    showToast(`${label} の評価を取り消しました`);
+    try {
+      const res = await created;
+      if (res.queued) {
+        const cid = res.pending.client_attempt_id;
+        if (!removePendingAttempt(cid) && syncedIdsByClientId.has(cid)) {
+          await api(`/api/attempts/${syncedIdsByClientId.get(cid)}`, { method: "DELETE" });
+        }
+      } else {
+        await api(`/api/attempts/${res.attempt.id}`, { method: "DELETE" });
+      }
+      await reloadOpenProblemDetail();
+      syncProblemAcrossViews(problem.id, { attemptsChanged: true });
+    } catch (err) {
+      showToast("取り消しに失敗しました");
+      await reloadOpenProblemDetail();
+      syncProblemAcrossViews(problem.id, { attemptsChanged: true });
+    }
+  });
+  created.catch(() => {
+    clearUndo(token);
+    if (todayEntry) loadToday().catch(() => {});
+    showToast("保存に失敗しました。もう一度お試しください");
+  });
+}
+
+function resolveDetailAttemptTarget(a) {
+  if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
+    return { mode: "pending", clientAttemptId: a.client_attempt_id };
+  }
+  const serverId = a.id ?? a.attempt_id ?? syncedIdsByClientId.get(a.client_attempt_id);
+  if (serverId != null) return { mode: "server", id: serverId };
+  return { mode: "none" };
+}
+
+async function updateDetailAttemptRating(a, problem, newRating) {
+  if (newRating === a.rating) return;
+  const target = resolveDetailAttemptTarget(a);
+  if (target.mode === "pending") {
+    updatePendingAttempt(target.clientAttemptId, { rating: newRating });
+    a.rating = newRating;
+    await reloadOpenProblemDetail();
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      editedAttempt: { client_attempt_id: target.clientAttemptId, rating: newRating },
+    });
+    showToast("仮保存の評価を更新しました");
+    return;
+  }
+  if (target.mode === "none") {
+    showToast("更新できませんでした");
+    return;
+  }
+  const prev = a.rating;
+  a.rating = newRating;
+  renderProblemDetailSheet();
+  try {
+    await api(`/api/attempts/${target.id}/rating`, {
+      method: "PUT",
+      body: JSON.stringify({ rating: newRating, mistake_type: a.mistake_type }),
+    });
+    await reloadOpenProblemDetail();
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      editedAttempt: { attempt_id: target.id, rating: newRating },
+    });
+    showToast("評価を更新しました");
+  } catch (err) {
+    a.rating = prev;
+    renderProblemDetailSheet();
+    showToast("更新に失敗しました。もう一度お試しください");
+  }
+}
+
+async function updateDetailAttemptMistake(a, problem, mistakeType) {
+  const target = resolveDetailAttemptTarget(a);
+  if (target.mode === "pending") {
+    updatePendingAttempt(target.clientAttemptId, { mistake_type: mistakeType });
+    a.mistake_type = mistakeType;
+    renderProblemDetailSheet();
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      editedAttempt: { client_attempt_id: target.clientAttemptId, mistake_type: mistakeType },
+    });
+    showToast("仮保存のミスタイプを更新しました");
+    return;
+  }
+  if (target.mode === "none") {
+    showToast("更新できませんでした");
+    return;
+  }
+  const prev = a.mistake_type;
+  a.mistake_type = mistakeType;
+  renderProblemDetailSheet();
+  try {
+    await api(`/api/attempts/${target.id}/rating`, {
+      method: "PUT",
+      body: JSON.stringify({ rating: a.rating, mistake_type: mistakeType }),
+    });
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      editedAttempt: { attempt_id: target.id, mistake_type: mistakeType },
+    });
+    showToast("ミスタイプを更新しました");
+  } catch (err) {
+    a.mistake_type = prev;
+    renderProblemDetailSheet();
+    showToast("更新に失敗しました。もう一度お試しください");
+  }
+}
+
+async function saveDetailAttemptMemo(a, problem, memo) {
+  const key = attemptKeyOf(a);
+  const target = resolveDetailAttemptTarget(a);
+  if (target.mode === "pending") {
+    updatePendingAttempt(target.clientAttemptId, { memo });
+    a.memo = memo || null;
+    delete detailState.draftMemos[key];
+    renderProblemDetailSheet();
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      editedAttempt: { client_attempt_id: target.clientAttemptId, memo: a.memo },
+    });
+    showToast("仮保存のメモを保存しました");
+    return;
+  }
+  if (target.mode === "none") {
+    showToast("保存できませんでした");
+    return;
+  }
+  const prev = a.memo;
+  a.memo = memo || null;
+  delete detailState.draftMemos[key];
+  renderProblemDetailSheet();
+  try {
+    await api(`/api/attempts/${target.id}/memo`, { method: "PUT", body: JSON.stringify({ memo }) });
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      editedAttempt: { attempt_id: target.id, memo: a.memo },
+    });
+    showToast("メモを保存しました");
+  } catch (err) {
+    a.memo = prev;
+    renderProblemDetailSheet();
+    showToast("保存に失敗しました。もう一度お試しください");
+  }
+}
+
+async function deleteAttemptFromDetail(a, problem) {
+  if (!confirm("この記録を削除しますか?間違えて付けた評価を取り消す場合はここから削除できます。")) return;
+  const key = attemptKeyOf(a);
+  const target = resolveDetailAttemptTarget(a);
+  if (target.mode === "pending") {
+    removePendingAttempt(target.clientAttemptId);
+    if (detailState.editingKey === key) detailState.editingKey = null;
+    delete detailState.draftMemos[key];
+    await reloadOpenProblemDetail();
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      deletedAttempt: { client_attempt_id: target.clientAttemptId },
+    });
+    showToast("仮保存の記録を削除しました");
+    return;
+  }
+  if (target.mode === "none") {
+    showToast("削除できませんでした");
+    return;
+  }
+  try {
+    await api(`/api/attempts/${target.id}`, { method: "DELETE" });
+    if (detailState.editingKey === key) detailState.editingKey = null;
+    delete detailState.draftMemos[key];
+    await reloadOpenProblemDetail();
+    syncProblemAcrossViews(problem.id, {
+      attemptsChanged: true,
+      deletedAttempt: { attempt_id: target.id },
+    });
+    showToast("記録を削除しました");
+  } catch (err) {
+    showToast("削除に失敗しました");
+  }
+}
+
+// 1対象=1更新経路の同期ハブ: 詳細シートや各行での変更を、開いている全タブ・キャッシュへ一括反映する
+function syncProblemAcrossViews(problemId, opts = {}) {
+  const fresh = detailState.detail && detailState.detail.id === problemId ? detailState.detail : null;
+
+  // 1. 本棚キャッシュと表示を更新
+  if (!opts.skipBookshelf) {
+    for (const [bidStr, book] of Object.entries(state.catalogCache)) {
+      let touched = false;
+      for (const s of book?.sections || []) {
+        for (const c of s.chapters || []) {
+          for (const u of c.units || []) {
+            for (const p of u.problems || []) {
+              if (p.id !== problemId) continue;
+              touched = true;
+              if (opts.starChanged) p.starred_at = opts.starred ? "now" : null;
+              if (opts.retireChanged) p.retired_at = opts.retired ? "now" : null;
+              if (fresh && opts.attemptsChanged) {
+                for (const k of ["srs_last_rating", "srs_min_rating", "srs_next_due_date", "srs_streak", "srs_graduated"]) {
+                  p[k] = fresh[k];
+                }
+                p.attempt_count = (fresh.attempts || []).length;
+                const solveTimes = (fresh.attempts || [])
+                  .filter((a) => a.source === "solve")
+                  .map((a) => a.created_at)
+                  .filter(Boolean)
+                  .sort();
+                p.last_solved_at = solveTimes.length ? solveTimes[solveTimes.length - 1] : null;
+                p._hasPending = pendingForProblem(problemId).length > 0;
+              }
+            }
+          }
+        }
+      }
+      if (touched) {
+        const bid = Number(bidStr);
+        syncCatalogCache(bid);
+        if (state.currentBookId === bid) {
+          if (opts.attemptsChanged && !fresh && navigator.onLine) {
+            renderBookshelfBook(bid).catch(() => {});
+          } else {
+            renderCatalog(book);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. 今日タブ(キュー・済み)を更新
+  if (!opts.skipToday && state.today) {
+    let todayDirty = false;
+    if (opts.starChanged) {
+      for (const p of state.today.queue || []) {
+        if (p.id === problemId) {
+          p.starred_at = opts.starred ? "now" : null;
+          todayDirty = true;
+        }
+      }
+      for (const a of state.today.done_today || []) {
+        if (a.id === problemId) {
+          a.starred_at = opts.starred ? "now" : null;
+          todayDirty = true;
+        }
+      }
+    }
+    if (opts.retireChanged) {
+      if (opts.retired) {
+        const before = (state.today.queue || []).length;
+        state.today.queue = (state.today.queue || []).filter((p) => p.id !== problemId);
+        if (state.today.queue.length !== before) todayDirty = true;
+      } else if (navigator.onLine) {
+        loadToday().catch(() => {});
+      }
+    }
+    if (opts.editedAttempt) {
+      const ed = opts.editedAttempt;
+      for (const a of state.today.done_today || []) {
+        const match =
+          (ed.attempt_id != null && a.attempt_id === ed.attempt_id) ||
+          (ed.client_attempt_id && a.client_attempt_id === ed.client_attempt_id);
+        if (!match) continue;
+        if ("rating" in ed) a.rating = ed.rating;
+        if ("mistake_type" in ed) a.mistake_type = ed.mistake_type;
+        if ("memo" in ed) a.memo = ed.memo;
+        todayDirty = true;
+      }
+    }
+    if (opts.deletedAttempt) {
+      const del = opts.deletedAttempt;
+      const before = (state.today.done_today || []).length;
+      state.today.done_today = (state.today.done_today || []).filter((a) => {
+        if (del.attempt_id != null && a.attempt_id === del.attempt_id) return false;
+        if (del.client_attempt_id && a.client_attempt_id === del.client_attempt_id) return false;
+        return true;
+      });
+      if (state.today.done_today.length < before) {
+        state.today.solved_today = Math.max(0, state.today.solved_today - (before - state.today.done_today.length));
+        todayDirty = true;
+      }
+    }
+    if (todayDirty) {
+      renderToday();
+      syncTodayCache();
+    }
+    if (opts.attemptsChanged && navigator.onLine) {
+      loadToday().catch(() => {});
+    }
+  }
+
+  // 3. 過去日履歴ビューを表示中なら更新
+  if (state.viewingDate !== todayStr() && (opts.attemptsChanged || opts.editedAttempt || opts.deletedAttempt)) {
+    loadHistoryForDate(state.viewingDate);
+  }
+
+  // 4. メモタブ・統計タブ・★ドロワーが開いていれば追従更新
+  if (document.getElementById("tab-notes").classList.contains("active") && opts.attemptsChanged) {
+    fetchAndRenderNotes().catch(() => {});
+  }
+  if (document.getElementById("tab-stats").classList.contains("active") && (opts.attemptsChanged || opts.starChanged || opts.retireChanged)) {
+    loadStats().catch(() => {});
+  }
+  if (starredDrawer.classList.contains("open") && (opts.starChanged || opts.attemptsChanged)) {
+    loadStarredList();
+  }
+}
+
+// 本棚のUndo失敗時など、単一問題のメタだけサーバーから再同期する補助
 async function refreshMetaOnly(problemId, metaEl) {
   if (!metaEl) return;
   try {
     const detail = await api(`/api/problems/${problemId}`);
-    // 履歴の削除・評価修正で未着手に戻る等した時、章の進捗と「続きから」も追いかけて直す
     const cached = findCatalogProblem(problemId);
     if (cached) {
       for (const k of ["srs_last_rating", "srs_min_rating", "srs_next_due_date", "srs_streak", "srs_graduated"]) cached[k] = detail[k];
@@ -2282,271 +2915,6 @@ async function refreshMetaOnly(problemId, metaEl) {
       : "未着手";
   } catch (err) {
     // 裏更新なので失敗は無視する
-  }
-}
-
-function renderProblemHistory(panelEl, detail, metaEl) {
-  panelEl.innerHTML = "";
-  const attempts = (detail.attempts || []).slice().reverse(); // 新しい順に表示
-  if (attempts.length === 0) {
-    panelEl.innerHTML = "<p class='meta'>まだ記録がありません。</p>";
-    return;
-  }
-  attempts.forEach((a) => panelEl.appendChild(renderHistoryAttemptRow(a, detail.id, panelEl, metaEl)));
-}
-
-function renderHistoryText(textEl, a) {
-  const bits = [];
-  if (a.pending) bits.push("未同期");
-  bits.push(a.local_date);
-  if (a.source === "seed") bits.push("自己申告");
-  if (a.source === "import") bits.push("移行データ");
-  if (a.mistake_type) bits.push(a.mistake_type);
-  if (a.memo) bits.push(a.memo);
-  textEl.textContent = bits.join(" ・ ");
-}
-
-function renderHistoryAttemptRow(a, problemId, panelEl, metaEl) {
-  const wrap = document.createElement("div");
-  wrap.className = "history-row-wrap";
-
-  const row = document.createElement("div");
-  row.className = "history-row";
-  const badge = document.createElement("span");
-  badge.className = "history-badge";
-  badge.style.background = `var(--rate-${a.rating})`;
-  badge.textContent = a.rating;
-  const text = document.createElement("span");
-  text.className = "history-text";
-  renderHistoryText(text, a);
-
-  const editPanel = document.createElement("div");
-  editPanel.className = "history-edit-panel hidden";
-
-  const editBtn = document.createElement("button");
-  editBtn.type = "button";
-  editBtn.className = "note-delete-btn";
-  editBtn.setAttribute("aria-label", "この記録を編集");
-  editBtn.innerHTML = ICON_PENCIL;
-  editBtn.addEventListener("click", () => {
-    if (!editPanel.classList.contains("hidden")) {
-      editPanel.classList.add("hidden");
-      return;
-    }
-    editPanel.classList.remove("hidden");
-    renderHistoryEditPanel(a, problemId, editPanel, panelEl, metaEl, badge, text);
-  });
-
-  const delBtn = document.createElement("button");
-  delBtn.type = "button";
-  delBtn.className = "note-delete-btn";
-  delBtn.setAttribute("aria-label", "この記録を削除");
-  delBtn.innerHTML = ICON_TRASH;
-  delBtn.addEventListener("click", async () => {
-    if (!confirm("この記録を削除しますか?間違えて付けた評価を取り消す場合はここから削除できます。")) return;
-    // 未同期の仮保存記録はローカルキューから直接削除する
-    if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
-      removePendingAttempt(a.client_attempt_id);
-      wrap.remove();
-      if (panelEl.children.length === 0) {
-        panelEl.innerHTML = "<p class='meta'>まだ記録がありません。</p>";
-      }
-      if (state.today) {
-        const before = (state.today.done_today || []).length;
-        state.today.done_today = (state.today.done_today || []).filter(
-          (d) => d.client_attempt_id !== a.client_attempt_id
-        );
-        if (state.today.done_today.length < before) {
-          state.today.solved_today = Math.max(0, state.today.solved_today - 1);
-          renderToday();
-        }
-      }
-      if (state.currentBookId) renderBookshelfBook(state.currentBookId);
-      showToast("仮保存の記録を削除しました");
-      return;
-    }
-    const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
-    if (targetId == null) {
-      showToast("削除できませんでした");
-      return;
-    }
-    // 2026-09-16: 削除も楽観的更新に統一。先に行を消し、失敗した時だけ履歴パネル全体を
-    // 取り直して復元する(個々の行だけを元に戻すより、確実に正しい状態に戻せるため)。
-    wrap.remove();
-    if (panelEl.children.length === 0) {
-      panelEl.innerHTML = "<p class='meta'>まだ記録がありません。</p>";
-    }
-    try {
-      await api(`/api/attempts/${targetId}`, { method: "DELETE" });
-      syncCatalogCache(state.currentBookId);
-      refreshMetaOnly(problemId, metaEl);
-    } catch (err) {
-      showToast("削除に失敗しました");
-      await refreshProblemHistory(problemId, panelEl, metaEl);
-    }
-  });
-
-  row.appendChild(badge);
-  row.appendChild(text);
-  row.appendChild(editBtn);
-  row.appendChild(delBtn);
-  wrap.appendChild(row);
-  wrap.appendChild(editPanel);
-  return wrap;
-}
-
-// 今日タブの済みセクション編集パネルと同じ構成(評価ボタン+メモ欄)を、本棚の履歴行にも展開する。
-function renderHistoryEditPanel(a, problemId, editPanelEl, historyPanelEl, metaEl, badgeEl, textEl) {
-  editPanelEl.innerHTML = "";
-
-  const btnWrap = document.createElement("div");
-  btnWrap.className = "rate-buttons-inline";
-  for (let r = 1; r <= 5; r++) {
-    const btn = document.createElement("button");
-    btn.className = "rate-btn";
-    btn.dataset.rating = String(r);
-    btn.textContent = String(r);
-    btn.title = RATING_LABELS[r];
-    if (r === a.rating) btn.style.outline = "2px solid #fff";
-    btn.addEventListener("click", () =>
-      changeHistoryRating(a, r, problemId, historyPanelEl, metaEl, badgeEl, textEl, editPanelEl)
-    );
-    btnWrap.appendChild(btn);
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.className = "note-edit-textarea";
-  textarea.placeholder = "メモを追加・編集";
-  textarea.value = a.memo || "";
-
-  const actions = document.createElement("div");
-  actions.className = "note-edit-actions";
-  const saveBtn = document.createElement("button");
-  saveBtn.type = "button";
-  saveBtn.className = "note-edit-save";
-  saveBtn.textContent = "メモを保存";
-  const save = () => saveHistoryMemo(a, textarea.value.trim(), problemId, historyPanelEl, metaEl, textEl);
-  saveBtn.addEventListener("click", save);
-  bindEnterToSave(textarea, save);
-  actions.appendChild(saveBtn);
-
-  editPanelEl.appendChild(btnWrap);
-  editPanelEl.appendChild(
-    buildEditMistakeChips(a.mistake_type, (mt) =>
-      changeHistoryMistake(a, mt, problemId, historyPanelEl, metaEl, badgeEl, textEl, editPanelEl)
-    )
-  );
-  editPanelEl.appendChild(textarea);
-  editPanelEl.appendChild(actions);
-}
-
-async function changeHistoryRating(a, newRating, problemId, historyPanelEl, metaEl, badgeEl, textEl, editPanelEl) {
-  if (newRating === a.rating) return;
-  if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
-    updatePendingAttempt(a.client_attempt_id, { rating: newRating });
-    a.rating = newRating;
-    badgeEl.style.background = `var(--rate-${a.rating})`;
-    badgeEl.textContent = a.rating;
-    renderHistoryText(textEl, a);
-    renderHistoryEditPanel(a, problemId, editPanelEl, historyPanelEl, metaEl, badgeEl, textEl);
-    const liveDone = (state.today?.done_today || []).find((d) => d.client_attempt_id === a.client_attempt_id);
-    if (liveDone) {
-      liveDone.rating = newRating;
-      renderTodayDoneSection();
-    }
-    showToast("仮保存の評価を更新しました");
-    return;
-  }
-  const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
-  const prev = { rating: a.rating, mistake_type: a.mistake_type };
-  a.rating = newRating;
-  badgeEl.style.background = `var(--rate-${a.rating})`;
-  badgeEl.textContent = a.rating;
-  renderHistoryText(textEl, a);
-  renderHistoryEditPanel(a, problemId, editPanelEl, historyPanelEl, metaEl, badgeEl, textEl);
-  try {
-    await api(`/api/attempts/${targetId}/rating`, {
-      method: "PUT",
-      body: JSON.stringify({ rating: newRating, mistake_type: a.mistake_type }),
-    });
-    syncCatalogCache(state.currentBookId);
-    refreshMetaOnly(problemId, metaEl);
-    showToast("評価を更新しました");
-  } catch (err) {
-    Object.assign(a, prev);
-    badgeEl.style.background = `var(--rate-${a.rating})`;
-    badgeEl.textContent = a.rating;
-    renderHistoryText(textEl, a);
-    renderHistoryEditPanel(a, problemId, editPanelEl, historyPanelEl, metaEl, badgeEl, textEl);
-    showToast("更新に失敗しました。もう一度お試しください");
-  }
-}
-
-// パネルを作り直すとメモ欄の書きかけが消えるため、チップの見た目だけ差し替える。
-async function changeHistoryMistake(a, mistakeType, problemId, historyPanelEl, metaEl, badgeEl, textEl, editPanelEl) {
-  const prevMistake = a.mistake_type;
-  const rerenderChips = () => {
-    editPanelEl.querySelector(".mistake-chips").replaceWith(
-      buildEditMistakeChips(a.mistake_type, (mt) =>
-        changeHistoryMistake(a, mt, problemId, historyPanelEl, metaEl, badgeEl, textEl, editPanelEl)
-      )
-    );
-    renderHistoryText(textEl, a);
-  };
-  if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
-    updatePendingAttempt(a.client_attempt_id, { mistake_type: mistakeType });
-    a.mistake_type = mistakeType;
-    rerenderChips();
-    const liveDone = (state.today?.done_today || []).find((d) => d.client_attempt_id === a.client_attempt_id);
-    if (liveDone) {
-      liveDone.mistake_type = mistakeType;
-      renderTodayDoneSection();
-    }
-    showToast("仮保存のミスタイプを更新しました");
-    return;
-  }
-  const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
-  a.mistake_type = mistakeType;
-  rerenderChips();
-  try {
-    await api(`/api/attempts/${targetId}/rating`, {
-      method: "PUT",
-      body: JSON.stringify({ rating: a.rating, mistake_type: mistakeType }),
-    });
-    syncCatalogCache(state.currentBookId);
-    showToast("ミスタイプを更新しました");
-  } catch (err) {
-    a.mistake_type = prevMistake;
-    rerenderChips();
-    showToast("更新に失敗しました。もう一度お試しください");
-  }
-}
-
-async function saveHistoryMemo(a, memo, problemId, historyPanelEl, metaEl, textEl) {
-  if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
-    updatePendingAttempt(a.client_attempt_id, { memo });
-    a.memo = memo || null;
-    renderHistoryText(textEl, a);
-    const liveDone = (state.today?.done_today || []).find((d) => d.client_attempt_id === a.client_attempt_id);
-    if (liveDone) {
-      liveDone.memo = a.memo;
-      renderTodayDoneSection();
-    }
-    showToast("仮保存のメモを保存しました");
-    return;
-  }
-  const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
-  const prevMemo = a.memo;
-  a.memo = memo || null;
-  renderHistoryText(textEl, a);
-  try {
-    await api(`/api/attempts/${targetId}/memo`, { method: "PUT", body: JSON.stringify({ memo }) });
-    syncCatalogCache(state.currentBookId);
-    showToast("メモを保存しました");
-  } catch (err) {
-    a.memo = prevMemo;
-    renderHistoryText(textEl, a);
-    showToast("保存に失敗しました。もう一度お試しください");
   }
 }
 
@@ -2626,6 +2994,23 @@ function renderNoteCard(note) {
   if (note.book_title) parts.push(`${note.book_title} ${formatProblemNumber(note.problem_number, note.problem_title)}`);
   if (note.unit_name) parts.push(note.unit_name);
   meta.textContent = parts.join(" ・ ");
+  if (note.kind === "attempt" && note.problem_id != null) {
+    meta.classList.add("note-card-tappable");
+    meta.title = "問題の詳細・履歴を開く";
+    meta.addEventListener("click", () =>
+      openProblemDetail(note.problem_id, {
+        seedProblem: {
+          id: note.problem_id,
+          book_id: note.book_id,
+          book_title: note.book_title,
+          number: note.problem_number,
+          title: note.problem_title,
+          unit_name: note.unit_name,
+        },
+        editAttemptId: note.id,
+      })
+    );
+  }
   const actions = document.createElement("div");
   actions.className = "note-card-actions";
   const editBtn = document.createElement("button");
@@ -2706,6 +3091,14 @@ function startEditNote(note, cardEl) {
     cardEl.replaceWith(renderNoteCard(note));
     try {
       await api(url, { method: "PUT", body: JSON.stringify(body) });
+      if (note.kind === "attempt") {
+        const doneEntry = (state.today?.done_today || []).find((d) => d.attempt_id === note.id);
+        if (doneEntry) {
+          doneEntry.memo = value;
+          renderTodayDoneSection();
+          syncTodayCache();
+        }
+      }
       showToast("更新しました");
     } catch (err) {
       showToast("更新に失敗しました");
@@ -3351,7 +3744,7 @@ function renderStatsWeak(d) {
     due.className = "weak-due";
     due.textContent = p.srs_next_due_date ? `次回 ${p.srs_next_due_date.slice(5)} ›` : "›";
     row.append(name, due);
-    row.addEventListener("click", () => openProblemInBookshelf(p.book_id, p.chapter_id, p.id));
+    row.addEventListener("click", () => openProblemDetail(p.id, { seedProblem: p }));
     list.appendChild(row);
   });
   if (d.weak.length > 5) {
@@ -3402,6 +3795,16 @@ function renderHeatmap(data) {
 // ---------- 設定タブ & APP INFO(更新履歴・アップデートバナー、2026-11-20追加) ----------
 
 const RELEASES = [
+  {
+    id: "2026-12-13-detail",
+    date: "13/12/2026",
+    title: "共通「問題詳細シート」に統一（全画面で同じ編集・削除・★・除外・本棚ジャンプ）",
+    items: [
+      "今日(未評価・済み・過去日)・本棚・メモ・統計(苦手)・★ドロワーのどこから問題名をタップしても、下から出る共通の「問題詳細シート」が開くように統一しました",
+      "今日タブの済み行からも評価履歴の閲覧・記録削除・★重要・もう出さない・本棚ジャンプができるようになり、評価やミスタイプ変更時にパネルが閉じず書きかけメモも保持されるようにしました",
+      "詳細シートでの編集・削除・★・もう出さない変更が、開いている他タブ(今日・本棚・過去日・メモ・統計・★ドロワー)へ即時反映されるようにしました",
+    ],
+  },
   {
     id: "2026-12-13",
     date: "13/12/2026",
@@ -3843,6 +4246,11 @@ document.addEventListener("keydown", (e) => {
 
 // 開いているパネル(手前にあるものから順)を1つ閉じる。閉じたらtrue
 function closeTopPanel() {
+  const detail = document.getElementById("problem-detail-overlay");
+  if (detail && !detail.classList.contains("hidden")) {
+    closeProblemDetail();
+    return true;
+  }
   const changelog = document.getElementById("changelog-overlay");
   if (changelog && !changelog.classList.contains("hidden")) {
     closeChangelogModal();
@@ -3869,8 +4277,10 @@ function closeTopPanel() {
 }
 
 function anyPanelOpen() {
+  const detail = document.getElementById("problem-detail-overlay");
   const changelog = document.getElementById("changelog-overlay");
   return (
+    (detail && !detail.classList.contains("hidden")) ||
     (changelog && !changelog.classList.contains("hidden")) ||
     !document.getElementById("shortcut-help").classList.contains("hidden") ||
     !document.getElementById("onboarding-overlay").classList.contains("hidden") ||

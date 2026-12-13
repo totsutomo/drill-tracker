@@ -336,6 +336,22 @@
     </div>
   </div>
 
+  <!-- 共通: 問題詳細シート(全画面から同じUIで問題・履歴を操作、2026-12-13追加) -->
+  <div id="problem-detail-overlay" class="overlay detail-overlay hidden" role="dialog" aria-modal="true" aria-label="問題の詳細">
+    <div class="overlay-inner detail-sheet">
+      <div class="detail-sheet-grab" aria-hidden="true"></div>
+      <div class="detail-sheet-header">
+        <div class="detail-sheet-titles">
+          <div class="detail-sheet-kicker" id="detail-kicker"></div>
+          <h2 class="detail-sheet-title" id="detail-title"></h2>
+          <div class="detail-sheet-unit" id="detail-unit"></div>
+        </div>
+        <button type="button" id="detail-close" class="panel-close detail-close-btn" aria-label="閉じる">×</button>
+      </div>
+      <div class="detail-sheet-body" id="detail-body"></div>
+    </div>
+  </div>
+
   <!-- 問題の評価・メモ入力 -->
   <div id="rate-modal" class="overlay hidden">
     <div class="overlay-inner">

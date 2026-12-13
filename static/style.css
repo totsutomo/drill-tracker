@@ -594,3 +594,46 @@ select, input[type="text"], input[type="search"], input[type="date"], input[type
 .changelog-card ul {
   margin: 8px 0 0; padding-left: 18px; color: var(--text-dim); font-size: 13px; line-height: 1.55;
 }
+
+
+/* ---------- オフライン・未同期ステータスバー & 未同期ラベル(2026-12-13) ---------- */
+.sync-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 0 0 12px; padding: 9px 12px; border-radius: 10px; font-size: 13px;
+  background: var(--bg-card); border: 1px solid var(--border); color: var(--text);
+}
+.sync-banner.is-offline {
+  background: var(--bg-elevated); border-color: var(--streak-flame);
+}
+.sync-banner.is-pending {
+  background: var(--accent-dim); border-color: var(--accent);
+}
+.sync-banner.is-syncing {
+  background: var(--bg-card); border-color: var(--accent);
+}
+.sync-banner-main {
+  display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; line-height: 1.4;
+}
+.sync-banner-icon {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  color: var(--streak-flame);
+}
+.sync-banner.is-pending .sync-banner-icon,
+.sync-banner.is-syncing .sync-banner-icon {
+  color: var(--accent);
+}
+.sync-banner-icon svg { width: 17px; height: 17px; }
+.sync-banner-icon svg.spin { animation: sync-spin 1s linear infinite; }
+@keyframes sync-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.sync-banner-text { min-width: 0; }
+.sync-banner-btn {
+  background: var(--accent); color: #171923; border: none; border-radius: 6px;
+  padding: 6px 11px; min-height: 36px; font-size: 12px; font-weight: 700;
+  cursor: pointer; flex-shrink: 0; white-space: nowrap;
+}
+.sync-banner-btn:active { transform: scale(0.96); }
+.pending-pill {
+  flex-shrink: 0; font-size: 11px; font-weight: 600; color: var(--streak-flame);
+  border: 1px solid var(--streak-flame); border-radius: 999px; padding: 1px 7px;
+  white-space: nowrap;
+}

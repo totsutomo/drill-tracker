@@ -205,11 +205,18 @@ async function cacheSet(path, data) {
 }
 
 async function api(path, options = {}, retries = 3) {
+  const { timeoutMs, ...fetchOptions } = options;
+  if (!navigator.onLine) {
+    const err = new Error("Offline");
+    err.isNetworkError = true;
+    throw err;
+  }
   apiProgressStart();
   try {
     for (let attempt = 0; ; attempt++) {
+      let timer = null;
       try {
-        const method = (options.method || "GET").toUpperCase();
+        const method = (fetchOptions.method || "GET").toUpperCase();
         const headers = { "Content-Type": "application/json" };
         // 書き込み系(POST/PUT/DELETE)のみ鍵を付ける(2026-10-04、サーバー側がDRILL_WRITE_TOKEN
         // を要求するようになったため)。GETはこのアプリの設計上公開のままなので付けない。
@@ -217,19 +224,398 @@ async function api(path, options = {}, retries = 3) {
           const config = window.DRILL_SYNC_CONFIG;
           if (config && config.writeToken) headers.Authorization = `Bearer ${config.writeToken}`;
         }
-        const res = await fetch(path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
-        if (!res.ok) throw new Error(`API error: ${res.status}`);
+        let signal = fetchOptions.signal;
+        if (timeoutMs && !signal && typeof AbortController !== "undefined") {
+          const ctrl = new AbortController();
+          signal = ctrl.signal;
+          timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        }
+        const res = await fetch(path, { ...fetchOptions, signal, headers: { ...headers, ...(fetchOptions.headers || {}) } });
+        if (!res.ok) {
+          const err = new Error(`API error: ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
         const data = await res.json();
-        if (!options.method || options.method.toUpperCase() === "GET") cacheSet(path, data);
+        if (!fetchOptions.method || fetchOptions.method.toUpperCase() === "GET") cacheSet(path, data);
         return data;
       } catch (err) {
-        if (attempt >= retries) throw err;
+        if (err && err.status === undefined) err.isNetworkError = true;
+        const canRetry = navigator.onLine && (err?.isNetworkError || (err?.status != null && err.status >= 500));
+        if (attempt >= retries || !canRetry) throw err;
         await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
   } finally {
     apiProgressEnd();
   }
+}
+
+// ---------- オフライン評価キュー(2026-12-13追加) ----------
+// オフライン中・通信失敗時に評価をlocalStorageへ仮保存し、オンライン復帰時に自動で
+// POST /api/attempts へ順次送信する。サーバー側はclient_attempt_idで冪等なので、
+// 通信途絶による再送でも重複登録されない。
+// IndexedDBのapi-cacheは「サーバー確定済みスナップショット」として保ち、画面表示時に
+// pendingAttemptsを上に重ねることで、リロードや取り消し・編集でもズレが起きないようにする。
+const PENDING_ATTEMPTS_KEY = "drill_pending_attempts_v1";
+let pendingAttempts = loadPendingAttempts();
+let flushPromise = null;
+let syncAuthRequired = false;
+// 同期が完了したclient_attempt_id → サーバー側のattempt_idの対応表(同期直後のUndo・編集用)
+const syncedIdsByClientId = new Map();
+
+function loadPendingAttempts() {
+  try {
+    const raw = localStorage.getItem(PENDING_ATTEMPTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function savePendingAttempts() {
+  try {
+    localStorage.setItem(PENDING_ATTEMPTS_KEY, JSON.stringify(pendingAttempts));
+  } catch (err) {
+    // ストレージ満杯・利用不可でもセッション内のメモリ上キューは維持する
+  }
+}
+
+function isRetryableSyncError(err) {
+  return !navigator.onLine || !err || err.isNetworkError || err.status == null || err.status >= 500 || err.status === 401;
+}
+
+function buildPendingAttempt(problem, rating, { memo = null, mistakeType = null, clientAttemptId = newClientId() } = {}) {
+  return {
+    client_attempt_id: clientAttemptId,
+    problem_id: problem.id,
+    rating,
+    local_date: todayStr(),
+    memo: memo || null,
+    mistake_type: mistakeType || null,
+    logged_at: nowLocalTimestamp(),
+    created_at: nowUtcSqlString(),
+    is_new: problem.srs_last_rating == null,
+    problem_meta: {
+      id: problem.id,
+      number: problem.number,
+      title: problem.title || null,
+      book_id: problem.book_id ?? state.currentBookId ?? null,
+      book_title: problem.book_title || "",
+      section_name: problem.section_name || "",
+      chapter_name: problem.chapter_name || "",
+      unit_name: problem.unit_name || "",
+    },
+  };
+}
+
+function enqueuePendingAttempt(item) {
+  if (!pendingAttempts.some((x) => x.client_attempt_id === item.client_attempt_id)) {
+    pendingAttempts.push(item);
+    savePendingAttempts();
+  }
+  renderSyncBanner();
+}
+
+function findPendingAttempt(clientAttemptId) {
+  if (!clientAttemptId) return null;
+  return pendingAttempts.find((x) => x.client_attempt_id === clientAttemptId) || null;
+}
+
+function removePendingAttempt(clientAttemptId) {
+  const before = pendingAttempts.length;
+  pendingAttempts = pendingAttempts.filter((x) => x.client_attempt_id !== clientAttemptId);
+  if (pendingAttempts.length !== before) {
+    if (pendingAttempts.length === 0) syncAuthRequired = false;
+    savePendingAttempts();
+    renderSyncBanner();
+    return true;
+  }
+  return false;
+}
+
+function updatePendingAttempt(clientAttemptId, patch) {
+  const item = findPendingAttempt(clientAttemptId);
+  if (!item) return null;
+  if ("rating" in patch) item.rating = patch.rating;
+  if ("memo" in patch) item.memo = patch.memo || null;
+  if ("mistake_type" in patch) item.mistake_type = patch.mistake_type || null;
+  savePendingAttempts();
+  renderSyncBanner();
+  return item;
+}
+
+function pendingForProblem(problemId) {
+  return pendingAttempts.filter((x) => x.problem_id === problemId);
+}
+
+// 対象エントリが未同期キューにあるか、すでにサーバーIDを持つかを判定する
+function resolveAttemptTarget(a) {
+  if (a.attempt_id != null) return { mode: "server", id: a.attempt_id };
+  if (a.client_attempt_id) {
+    if (findPendingAttempt(a.client_attempt_id)) {
+      return { mode: "pending", clientAttemptId: a.client_attempt_id };
+    }
+    if (syncedIdsByClientId.has(a.client_attempt_id)) {
+      a.attempt_id = syncedIdsByClientId.get(a.client_attempt_id);
+      a.pending = false;
+      return { mode: "server", id: a.attempt_id };
+    }
+  }
+  return { mode: "none" };
+}
+
+// 今日タブの取得結果(サーバー/IndexedDBキャッシュ)に未同期キューを重ねる(冪等)
+function applyPendingToToday(data) {
+  if (!data || pendingAttempts.length === 0) return data;
+  const doneToday = Array.isArray(data.done_today) ? data.done_today.slice() : [];
+  const existingClientIds = new Set(doneToday.map((a) => a.client_attempt_id).filter(Boolean));
+  let queue = Array.isArray(data.queue) ? data.queue.slice() : [];
+  let solvedToday = data.solved_today || 0;
+  let streakDays = data.streak_days;
+  let streakTodayDone = data.streak_today_done;
+
+  for (const item of pendingAttempts) {
+    if (item.local_date !== data.date) continue;
+    if (existingClientIds.has(item.client_attempt_id)) continue;
+    existingClientIds.add(item.client_attempt_id);
+    queue = queue.filter((p) => p.id !== item.problem_id);
+    const entry = {
+      ...(item.problem_meta || {}),
+      id: item.problem_id,
+      rating: item.rating,
+      memo: item.memo,
+      mistake_type: item.mistake_type,
+      created_at: item.created_at,
+      attempt_id: null,
+      client_attempt_id: item.client_attempt_id,
+      is_new: item.is_new,
+      pending: true,
+    };
+    if (streakTodayDone === false) {
+      streakTodayDone = true;
+      if (streakDays != null) streakDays++;
+      entry.flippedStreak = true;
+    }
+    doneToday.unshift(entry);
+    solvedToday++;
+  }
+  return {
+    ...data,
+    queue,
+    done_today: doneToday,
+    solved_today: solvedToday,
+    streak_days: streakDays,
+    streak_today_done: streakTodayDone,
+  };
+}
+
+// 本棚カタログの取得結果(サーバー/IndexedDBキャッシュ)に未同期キューを重ねる
+function applyPendingToCatalog(book) {
+  if (!book || pendingAttempts.length === 0) return book;
+  const byId = new Map();
+  for (const s of book.sections || []) {
+    for (const c of s.chapters || []) {
+      for (const u of c.units || []) {
+        for (const p of u.problems || []) byId.set(p.id, p);
+      }
+    }
+  }
+  for (const item of pendingAttempts) {
+    const p = byId.get(item.problem_id);
+    if (!p) continue;
+    const priorMin = p.srs_min_rating ?? p.srs_last_rating ?? null;
+    const preview = previewSrsNextDue(p.srs_streak || 0, item.rating, item.local_date, priorMin);
+    p.srs_last_rating = item.rating;
+    p.srs_min_rating = preview.minRating;
+    p.srs_next_due_date = preview.nextDue;
+    p.srs_streak = preview.streak;
+    p.srs_graduated = preview.graduated ? 1 : 0;
+    p.attempt_count = (p.attempt_count || 0) + 1;
+    if (!p.last_solved_at || item.created_at > p.last_solved_at) {
+      p.last_solved_at = item.created_at;
+    }
+    p._hasPending = true;
+  }
+  return book;
+}
+
+const ICON_CLOUD_OFF =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M2 2l20 20"/><path d="M5.782 5.782A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.307-.193"/>' +
+  '<path d="M21.532 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.008 7.008 0 0 0 10 5.07"/></svg>';
+const ICON_CLOUD_UPLOAD =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M12 13v8"/><path d="m8 17 4-4 4 4"/>' +
+  '<path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/></svg>';
+const ICON_SYNC_SPIN =
+  '<svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>' +
+  '<path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
+const ICON_ALERT =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+
+function renderSyncBanner() {
+  const banner = document.getElementById("offline-sync-banner");
+  if (!banner) return;
+  const iconEl = document.getElementById("sync-banner-icon");
+  const textEl = document.getElementById("sync-banner-text");
+  const btnEl = document.getElementById("sync-banner-btn");
+  const count = pendingAttempts.length;
+  const online = navigator.onLine;
+
+  if (online && count === 0 && !syncAuthRequired) {
+    banner.classList.add("hidden");
+    banner.classList.remove("is-offline", "is-pending", "is-syncing");
+    return;
+  }
+
+  banner.classList.remove("hidden", "is-offline", "is-pending", "is-syncing");
+  btnEl.classList.add("hidden");
+  btnEl.onclick = null;
+
+  if (!online) {
+    banner.classList.add("is-offline");
+    iconEl.innerHTML = ICON_CLOUD_OFF;
+    textEl.textContent = count > 0
+      ? `オフライン中・未同期の評価 ${count}件（オンライン復帰時に自動同期）`
+      : "オフライン中・評価は端末に仮保存されます";
+  } else if (flushPromise) {
+    banner.classList.add("is-syncing");
+    iconEl.innerHTML = ICON_SYNC_SPIN;
+    textEl.textContent = `未同期の評価 ${count}件を同期中...`;
+  } else if (syncAuthRequired) {
+    banner.classList.add("is-pending");
+    iconEl.innerHTML = ICON_ALERT;
+    textEl.textContent = `未同期の評価 ${count}件・同期にはページの再読み込みが必要です`;
+    btnEl.textContent = "再読み込み";
+    btnEl.classList.remove("hidden");
+    btnEl.onclick = () => location.reload();
+  } else {
+    banner.classList.add("is-pending");
+    iconEl.innerHTML = ICON_CLOUD_UPLOAD;
+    textEl.textContent = `未同期の評価 ${count}件`;
+    btnEl.textContent = "今すぐ同期";
+    btnEl.classList.remove("hidden");
+    btnEl.onclick = () => flushPendingAttempts({ manual: true });
+  }
+}
+
+async function flushPendingAttempts({ manual = false } = {}) {
+  if (flushPromise) return flushPromise;
+  if (pendingAttempts.length === 0) {
+    renderSyncBanner();
+    return { synced: 0, remaining: 0 };
+  }
+  if (!navigator.onLine) {
+    renderSyncBanner();
+    if (manual) showToast("オフラインのため同期できません");
+    return { synced: 0, remaining: pendingAttempts.length };
+  }
+
+  flushPromise = (async () => {
+    syncAuthRequired = false;
+    renderSyncBanner();
+    let synced = 0;
+    try {
+      while (pendingAttempts.length > 0 && navigator.onLine) {
+        const item = pendingAttempts[0];
+        const snapshot = {
+          client_attempt_id: item.client_attempt_id,
+          problem_id: item.problem_id,
+          rating: item.rating,
+          local_date: item.local_date,
+          memo: item.memo,
+          mistake_type: item.mistake_type,
+          logged_at: item.logged_at,
+        };
+        try {
+          const created = await api(
+            "/api/attempts",
+            {
+              method: "POST",
+              body: JSON.stringify({
+                client_attempt_id: snapshot.client_attempt_id,
+                problem_id: snapshot.problem_id,
+                rating: snapshot.rating,
+                local_date: snapshot.local_date,
+                memo: snapshot.memo,
+                mistake_type: snapshot.mistake_type,
+              }),
+              timeoutMs: 12000,
+            },
+            1
+          );
+          syncedIdsByClientId.set(snapshot.client_attempt_id, created.id);
+          const current = findPendingAttempt(snapshot.client_attempt_id);
+          if (!current) {
+            // 送信中にユーザーが取り消し(Undo)した場合はサーバー側の記録も消す
+            await api(`/api/attempts/${created.id}`, { method: "DELETE" }, 1).catch(() => {});
+            continue;
+          }
+          // 送信中に評価・ミスタイプ・メモが編集されていたら最新内容で上書きする
+          if (current.rating !== snapshot.rating || current.mistake_type !== snapshot.mistake_type) {
+            await api(
+              `/api/attempts/${created.id}/rating`,
+              {
+                method: "PUT",
+                body: JSON.stringify({ rating: current.rating, mistake_type: current.mistake_type }),
+              },
+              1
+            );
+          }
+          if ((current.memo || "") !== (snapshot.memo || "")) {
+            await api(
+              `/api/attempts/${created.id}/memo`,
+              { method: "PUT", body: JSON.stringify({ memo: current.memo || "" }) },
+              1
+            );
+          }
+          removePendingAttempt(snapshot.client_attempt_id);
+          const liveEntry = (state.today?.done_today || []).find(
+            (d) => d.client_attempt_id === snapshot.client_attempt_id
+          );
+          if (liveEntry) {
+            liveEntry.attempt_id = created.id;
+            liveEntry.pending = false;
+          }
+          syncAttemptToStudyTracker(snapshot.logged_at);
+          synced++;
+        } catch (err) {
+          if (err?.status === 401) {
+            syncAuthRequired = true;
+            break;
+          }
+          if (err?.status != null && err.status >= 400 && err.status < 500) {
+            console.error("Dropping invalid pending attempt:", snapshot, err);
+            removePendingAttempt(snapshot.client_attempt_id);
+            continue;
+          }
+          break;
+        }
+      }
+    } finally {
+      flushPromise = null;
+      renderSyncBanner();
+    }
+    if (synced > 0) {
+      showToast(`未同期の評価 ${synced}件を同期しました`);
+      refreshActiveTab();
+    } else if (manual && pendingAttempts.length > 0) {
+      showToast(
+        syncAuthRequired
+          ? "同期にはページの再読み込みが必要です"
+          : "同期できませんでした。通信状況を確認してください"
+      );
+    }
+    return { synced, remaining: pendingAttempts.length };
+  })();
+  return flushPromise;
 }
 
 // 楽観的更新の成功後にIndexedDBキャッシュ(loadWithCacheが読むstale-while-revalidate用)も
@@ -238,13 +624,14 @@ async function api(path, options = {}, retries = 3) {
 // これを放っておくと「タブを離れて戻る→一瞬古い状態が描画される→フレッシュな取得で直る」
 // というフリッカーが起きる(以前は成功後に必ずrenderBookshelfBook等でGETし直していたため
 // 気づかなかった問題)。
+// 未同期キューが残っている間は、IndexedDBのサーバー確定スナップショットへ未同期分を混ぜない。
 function syncTodayCache() {
-  if (!state.today) return;
+  if (!state.today || pendingAttempts.length > 0) return;
   cacheSet(`/api/queue/today?date=${todayStr()}`, state.today);
 }
 
 function syncCatalogCache(bookId) {
-  if (state.catalogCache[bookId]) {
+  if (state.catalogCache[bookId] && pendingAttempts.length === 0) {
     cacheSet(`/api/books/${bookId}/catalog`, state.catalogCache[bookId]);
   }
 }
@@ -370,11 +757,12 @@ function previewSrsNextDue(priorStreak, rating, fromDate, priorMinRating = null)
 }
 
 // count = これまでの記録の件数(履歴パネルに並ぶ数)。何回つまずいた問題かを開かずに分かるようにする(2026-09-27)
-function formatSrsMeta(rating, nextDue, graduated, count, minRating = null) {
+function formatSrsMeta(rating, nextDue, graduated, count, minRating = null, pending = false) {
+  const prefix = pending ? "未同期 ・ " : "";
   const times = count ? `${count}回 / ` : "";
   const minBit = minRating != null && minRating < rating ? `(過去最低${minRating}) ` : "";
   const dueBit = graduated || !nextDue ? "卒業" : `次回 ${nextDue}`;
-  return `${times}評価${rating} ${minBit}/ ${dueBit}(タップで履歴)`;
+  return `${prefix}${times}評価${rating} ${minBit}/ ${dueBit}(タップで履歴)`;
 }
 
 // ---------- アイコン(絵文字を使わず、アプリのトーンに合わせた線画SVGを共通定義) ----------
@@ -448,31 +836,52 @@ const expandedChapterIds = new Set(loadPref("drill_expanded_chapters", []));
 // ---------- 共通: attempt送信 ----------
 
 async function submitAttempt(problem, rating, { memo = null, mistakeType = null } = {}) {
+  const clientAttemptId = newClientId();
+  const pendingItem = buildPendingAttempt(problem, rating, { memo, mistakeType, clientAttemptId });
   const payload = {
-    client_attempt_id: newClientId(),
+    client_attempt_id: clientAttemptId,
     problem_id: problem.id,
     rating,
-    local_date: todayStr(),
-    memo,
-    mistake_type: mistakeType,
+    local_date: pendingItem.local_date,
+    memo: pendingItem.memo,
+    mistake_type: pendingItem.mistake_type,
   };
-  const result = await api("/api/attempts", { method: "POST", body: JSON.stringify(payload) });
-  syncAttemptToStudyTracker();
-  return result;
+  if (!navigator.onLine) {
+    enqueuePendingAttempt(pendingItem);
+    return { synced: false, queued: true, pending: pendingItem };
+  }
+  try {
+    const result = await api(
+      "/api/attempts",
+      { method: "POST", body: JSON.stringify(payload), timeoutMs: 10000 },
+      1
+    );
+    syncedIdsByClientId.set(clientAttemptId, result.id);
+    syncAttemptToStudyTracker(pendingItem.logged_at);
+    if (pendingAttempts.length > 0) flushPendingAttempts();
+    return { synced: true, queued: false, attempt: result };
+  } catch (err) {
+    if (isRetryableSyncError(err)) {
+      if (err?.status === 401) syncAuthRequired = true;
+      enqueuePendingAttempt(pendingItem);
+      return { synced: false, queued: true, pending: pendingItem };
+    }
+    throw err;
+  }
 }
 
 // Compass(study-tracker、別オリジン)へこのattemptを自動記録。ベストエフォートで、
 // 失敗してもUIには一切影響させない(vocab-appのsyncStudySessionと同方針、2026-09-19)。
 // 2026-10-01に「Compassの学習ログが数学0分の行で埋まる」ため一度廃止したが、問題数はCompassの
 // ヒートマップ・今日の実績に使うので10-02に復活。0分の行はCompass側の学習ログ一覧で隠す。
-function syncAttemptToStudyTracker() {
+function syncAttemptToStudyTracker(loggedAt = nowLocalTimestamp()) {
   const config = window.DRILL_SYNC_CONFIG;
   if (!config || !config.studyTrackerUrl || !config.studyTrackerToken) return;
   const url = `${config.studyTrackerUrl}/api/study-logs/drill-sync?token=${encodeURIComponent(config.studyTrackerToken)}`;
   fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ count: 1, logged_at: nowLocalTimestamp() }),
+    body: JSON.stringify({ count: 1, logged_at: loggedAt }),
     keepalive: true,
   }).catch(() => {});
 }
@@ -482,7 +891,7 @@ function syncAttemptToStudyTracker() {
 async function loadToday() {
   const date = todayStr();
   await loadWithCache(`/api/queue/today?date=${date}`, (data) => {
-    state.today = data;
+    state.today = applyPendingToToday(data);
     renderToday();
   });
 }
@@ -551,8 +960,8 @@ function renderTodayLists() {
   document.getElementById("today-extra-list").classList.toggle("hidden", extraPending.length + extraDone.length === 0);
 
   // 補充用のバッファが尽きそうなら裏でサーバーから取り直す(連続で解き続けた時だけ)。
-  // サーバーに残りが無い(queue_exhausted)時は空振りになるので取りに行かない
-  if (data.queue.length < goalPendingN + extraN && !data.queue_exhausted && !todayRefillInFlight) {
+  // サーバーに残りが無い(queue_exhausted)時やオフライン時は空振りになるので取りに行かない
+  if (navigator.onLine && !flushPromise && data.queue.length < goalPendingN + extraN && !data.queue_exhausted && !todayRefillInFlight) {
     todayRefillInFlight = true;
     setTimeout(refillTodayQueue, 800);
   }
@@ -563,13 +972,17 @@ function renderTodayLists() {
 let todayAttemptsInFlight = 0;
 
 async function refillTodayQueue() {
-  if (todayAttemptsInFlight > 0) {
+  if (!navigator.onLine) {
+    todayRefillInFlight = false;
+    return;
+  }
+  if (todayAttemptsInFlight > 0 || flushPromise) {
     setTimeout(refillTodayQueue, 800);
     return;
   }
   try {
     const data = await api(`/api/queue/today?date=${todayStr()}`);
-    if (todayAttemptsInFlight > 0 || !state.today) return;
+    if (todayAttemptsInFlight > 0 || flushPromise || !state.today) return;
     const solvedIds = new Set((state.today.done_today || []).map((d) => d.id));
     state.today.queue = data.queue.filter((p) => !solvedIds.has(p.id));
     state.today.queue_exhausted = data.queue_exhausted;
@@ -740,25 +1153,43 @@ function rerenderTodayAfterStateChange() {
 async function recordTodayAttempt(problem, rating, { memo = null, mistakeType = null } = {}) {
   let ok = true;
   let entry;
+  const label = `${problem.book_title || ""} #${problem.number}`;
   todayAttemptsInFlight++;
+  let token = 0;
   const created = optimistic(
     () => {
       entry = addSolveToTodayState(problem, rating, { memo, mistakeType });
       rerenderTodayAfterStateChange();
     },
     () => {
-      // 失敗時はローカルの見込みを信用せず、サーバーの状態を取り直して確実に整合させる
+      // 恒久エラー時はローカルの見込みを信用せず、サーバーの状態を取り直して確実に整合させる
       ok = false;
-      loadToday();
+      loadToday().catch(() => {});
     },
     () => submitAttempt(problem, rating, { memo, mistakeType })
-  ).then((c) => {
-    entry.attempt_id = c.id;
-    syncTodayCache();
-    return c;
+  ).then((res) => {
+    if (res.synced) {
+      entry.attempt_id = res.attempt.id;
+      entry.client_attempt_id = res.attempt.client_attempt_id;
+      entry.pending = false;
+      syncTodayCache();
+    } else if (res.queued) {
+      entry.pending = true;
+      entry.client_attempt_id = res.pending.client_attempt_id;
+      rerenderTodayAfterStateChange();
+      if (lastUndo && lastUndo.token === token) {
+        showToast(`${label} を評価${rating}で仮保存（オンライン時に同期）`, {
+          label: "取り消す",
+          onClick: undoLastRating,
+        });
+      }
+    }
+    return res;
   });
-  const label = `${problem.book_title || ""} #${problem.number}`;
-  const token = offerUndo(`${label} を評価${rating}で記録`, () => undoTodayRating(entry, problem, label, created));
+  const initialMsg = navigator.onLine
+    ? `${label} を評価${rating}で記録`
+    : `${label} を評価${rating}で仮保存（オンライン時に同期）`;
+  token = offerUndo(initialMsg, () => undoTodayRating(entry, problem, label, created));
   await created.catch(() => clearUndo(token));
   todayAttemptsInFlight--;
   return ok;
@@ -820,12 +1251,20 @@ async function undoTodayRating(entry, problem, label, created) {
   }
   showToast(`${label} の評価を取り消しました`);
   try {
-    const c = await created;
-    await api(`/api/attempts/${c.id}`, { method: "DELETE" });
-    syncTodayCache();
+    const res = await created;
+    if (res.queued) {
+      const cid = res.pending.client_attempt_id;
+      if (!removePendingAttempt(cid) && syncedIdsByClientId.has(cid)) {
+        await api(`/api/attempts/${syncedIdsByClientId.get(cid)}`, { method: "DELETE" });
+      }
+      syncTodayCache();
+    } else {
+      await api(`/api/attempts/${res.attempt.id}`, { method: "DELETE" });
+      syncTodayCache();
+    }
   } catch (err) {
     showToast("取り消しに失敗しました。最新の状態を再取得します");
-    await loadToday();
+    await loadToday().catch(() => {});
   }
 }
 
@@ -884,6 +1323,13 @@ function renderTodayDoneRow(a) {
   badge.textContent = a.rating;
 
   row.appendChild(info);
+  if (a.pending) {
+    const pill = document.createElement("span");
+    pill.className = "pending-pill";
+    pill.textContent = "未同期";
+    pill.title = "端末に仮保存中（オンライン復帰時に自動同期）";
+    row.appendChild(pill);
+  }
   row.appendChild(badge);
   wrap.appendChild(row);
   wrap.appendChild(editPanel);
@@ -949,17 +1395,26 @@ function renderTodayDoneEditPanel(a, panelEl) {
 // プレビュー計算はしない(済みセクション自体にも次回予定日は表示していない)。
 async function changeTodayDoneRating(a, newRating, panelEl) {
   if (newRating === a.rating) return;
+  const target = resolveAttemptTarget(a);
+  if (target.mode === "pending") {
+    updatePendingAttempt(target.clientAttemptId, { rating: newRating });
+    a.rating = newRating;
+    renderTodayDoneSection();
+    showToast("仮保存の評価を更新しました");
+    return;
+  }
+  if (target.mode === "none") {
+    showToast("送信完了を待ってから変更してください");
+    return;
+  }
   const prev = { attempt_id: a.attempt_id, rating: a.rating, mistake_type: a.mistake_type, created_at: a.created_at };
   a.rating = newRating;
   renderTodayDoneSection();
   try {
-    await api(`/api/attempts/${prev.attempt_id}`, { method: "DELETE" });
-    const created = await submitAttempt(a, newRating, {
-      memo: a.memo,
-      mistakeType: a.mistake_type,
+    await api(`/api/attempts/${target.id}/rating`, {
+      method: "PUT",
+      body: JSON.stringify({ rating: newRating, mistake_type: a.mistake_type }),
     });
-    a.attempt_id = created.id;
-    a.created_at = created.created_at;
     syncTodayCache();
     showToast("評価を更新しました");
   } catch (err) {
@@ -971,11 +1426,23 @@ async function changeTodayDoneRating(a, newRating, panelEl) {
 
 // ミスタイプだけの変更は削除→付け直しではなくPUT /api/attempts/{id}/rating(評価は据え置き)で済ませる。
 async function changeTodayDoneMistake(a, mistakeType) {
+  const target = resolveAttemptTarget(a);
+  if (target.mode === "pending") {
+    updatePendingAttempt(target.clientAttemptId, { mistake_type: mistakeType });
+    a.mistake_type = mistakeType;
+    renderTodayDoneSection();
+    showToast("仮保存のミスタイプを更新しました");
+    return;
+  }
+  if (target.mode === "none") {
+    showToast("送信完了を待ってから変更してください");
+    return;
+  }
   const prevMistake = a.mistake_type;
   a.mistake_type = mistakeType;
   renderTodayDoneSection();
   try {
-    await api(`/api/attempts/${a.attempt_id}/rating`, {
+    await api(`/api/attempts/${target.id}/rating`, {
       method: "PUT",
       body: JSON.stringify({ rating: a.rating, mistake_type: mistakeType }),
     });
@@ -989,11 +1456,23 @@ async function changeTodayDoneMistake(a, mistakeType) {
 }
 
 async function saveTodayDoneMemo(a, memo, panelEl) {
+  const target = resolveAttemptTarget(a);
+  if (target.mode === "pending") {
+    updatePendingAttempt(target.clientAttemptId, { memo });
+    a.memo = memo || null;
+    renderTodayDoneSection();
+    showToast("仮保存のメモを保存しました");
+    return;
+  }
+  if (target.mode === "none") {
+    showToast("送信完了を待ってから保存してください");
+    return;
+  }
   const prevMemo = a.memo;
   a.memo = memo || null;
   renderTodayDoneSection();
   try {
-    await api(`/api/attempts/${a.attempt_id}/memo`, { method: "PUT", body: JSON.stringify({ memo }) });
+    await api(`/api/attempts/${target.id}/memo`, { method: "PUT", body: JSON.stringify({ memo }) });
     syncTodayCache();
     showToast("メモを保存しました");
   } catch (err) {
@@ -1036,12 +1515,37 @@ async function goToDate(dateStr) {
 }
 
 async function loadHistoryForDate(dateStr) {
-  await loadWithCache(`/api/attempts/by-date?date=${dateStr}`, (data) => {
-    // 連打でリクエストが前後した時、後から返ってきた古い日付のレスポンスで
-    // 今見ている日付の表示を上書きしないためのガード
+  const overlayPendingForDate = (data) => {
+    const entries = Array.isArray(data.entries) ? data.entries.slice() : [];
+    const existing = new Set(entries.map((e) => e.client_attempt_id).filter(Boolean));
+    for (const item of pendingAttempts) {
+      if (item.local_date !== dateStr || existing.has(item.client_attempt_id)) continue;
+      existing.add(item.client_attempt_id);
+      entries.unshift({
+        ...(item.problem_meta || {}),
+        id: item.problem_id,
+        rating: item.rating,
+        memo: item.memo,
+        mistake_type: item.mistake_type,
+        created_at: item.created_at,
+        attempt_id: null,
+        client_attempt_id: item.client_attempt_id,
+        pending: true,
+      });
+    }
+    return { ...data, solved_count: entries.length, entries };
+  };
+  try {
+    await loadWithCache(`/api/attempts/by-date?date=${dateStr}`, (data) => {
+      // 連打でリクエストが前後した時、後から返ってきた古い日付のレスポンスで
+      // 今見ている日付の表示を上書きしないためのガード
+      if (state.viewingDate !== dateStr) return;
+      renderHistoryList(overlayPendingForDate(data));
+    });
+  } catch (err) {
     if (state.viewingDate !== dateStr) return;
-    renderHistoryList(data);
-  });
+    renderHistoryList(overlayPendingForDate({ date: dateStr, solved_count: 0, entries: [] }));
+  }
 }
 
 function renderHistoryList(data) {
@@ -1399,13 +1903,21 @@ async function renderBookshelfBook(bookId) {
     const r = state.pendingReveal;
     if (r && r.bookId === bookId) revealProblemInBookshelf(r.chapterId, r.problemId);
   };
-  await loadWithCache(`/api/books/${bookId}/catalog`, (data) => {
-    state.catalogCache[bookId] = data;
-    if (state.currentBookId === bookId) {
-      renderCatalog(data);
-      reveal();
+  try {
+    await loadWithCache(`/api/books/${bookId}/catalog`, (data) => {
+      const overlaid = applyPendingToCatalog(data);
+      state.catalogCache[bookId] = overlaid;
+      if (state.currentBookId === bookId) {
+        renderCatalog(overlaid);
+        reveal();
+      }
+    });
+  } catch (err) {
+    if (state.currentBookId === bookId && !state.catalogCache[bookId]) {
+      document.getElementById("bookshelf-tree").innerHTML =
+        "<p class='meta'>オフラインのためこの本を読み込めません。オンライン時に一度開くと端末に保存されます。</p>";
     }
-  });
+  }
   if (state.pendingReveal && state.pendingReveal.bookId === bookId) state.pendingReveal = null;
 }
 
@@ -1482,20 +1994,27 @@ function renderBookshelfRow(problem, book) {
   const meta = document.createElement("div");
   meta.className = "p-meta";
   meta.textContent = problem.srs_last_rating
-    ? formatSrsMeta(problem.srs_last_rating, problem.srs_next_due_date, problem.srs_graduated, problem.attempt_count, problem.srs_min_rating)
+    ? formatSrsMeta(
+        problem.srs_last_rating,
+        problem.srs_next_due_date,
+        problem.srs_graduated,
+        problem.attempt_count,
+        problem.srs_min_rating,
+        !!problem._hasPending
+      )
     : "未着手";
   info.appendChild(num);
   info.appendChild(meta);
   info.addEventListener("click", () => toggleProblemHistory(problem.id, historyPanel, meta));
 
-  const namedProblem = { ...problem, book_title: book.title };
+  const namedProblem = { ...problem, book_id: book.id, book_title: book.title };
 
   // 新規評価1件ぶんのSRS見込みをその場で計算してmeta表示・problemのローカル状態を即座に
   // 書き換える(2026-09-16、楽観的更新に統一する方針)。previewSrsNextDueは「追加前のstreak」
   // が必要で、新規評価(このボタン)の場合はproblem.srs_streakがそのまま使える
   // (既存評価の書き換え系操作は「追加前streak」を復元できないため対象外、そちらは
   // changeTodayDoneRating/changeHistoryRatingで別途コメント)。
-  function applyRatingPreview(rating) {
+  function applyRatingPreview(rating, pending = false) {
     const priorMin = problem.srs_min_rating ?? problem.srs_last_rating ?? null;
     const preview = previewSrsNextDue(problem.srs_streak || 0, rating, todayStr(), priorMin);
     problem.srs_last_rating = rating;
@@ -1505,11 +2024,19 @@ function renderBookshelfRow(problem, book) {
     problem.srs_graduated = preview.graduated ? 1 : 0;
     problem.attempt_count = (problem.attempt_count || 0) + 1;
     problem.last_solved_at = nowUtcSqlString();
-    meta.textContent = formatSrsMeta(rating, preview.nextDue, preview.graduated, problem.attempt_count, preview.minRating);
+    if (pending) problem._hasPending = true;
+    meta.textContent = formatSrsMeta(
+      rating,
+      preview.nextDue,
+      preview.graduated,
+      problem.attempt_count,
+      preview.minRating,
+      !!problem._hasPending
+    );
   }
 
   // 番号ボタン(メモなし)とメモ付きモーダルの共通処理。先にmeta表示・problemの状態・今日タブの
-  // 「済み」を書き換え(楽観的更新)、失敗した時だけ元に戻す。記録後はトーストの「取り消す」/Zキーで戻せる。
+  // 「済み」を書き換え(楽観的更新)、オフライン時は端末キューへ仮保存する。記録後はトーストの「取り消す」/Zキーで戻せる。
   function recordFromBookshelf(rating, opts = {}) {
     const prevMeta = meta.textContent;
     const prevFields = {
@@ -1520,13 +2047,14 @@ function renderBookshelfRow(problem, book) {
       srs_graduated: problem.srs_graduated,
       attempt_count: problem.attempt_count,
       last_solved_at: problem.last_solved_at,
+      _hasPending: problem._hasPending,
     };
     const restore = () => {
       Object.assign(problem, prevFields);
       meta.textContent = prevMeta;
       refreshBookshelfSummary();
     };
-    applyRatingPreview(rating);
+    applyRatingPreview(rating, !navigator.onLine);
     refreshBookshelfSummary();
     // 今日タブが裏で開いていなくても「済み」件数へ即反映する(2026-09-19)。
     // namedProblemは行を作った時点のコピーなので、2回目以降の評価でも新規扱いにならないよう
@@ -1534,34 +2062,82 @@ function renderBookshelfRow(problem, book) {
     namedProblem.srs_last_rating = prevFields.srs_last_rating;
     const todayEntry = addSolveToTodayState(namedProblem, rating, opts);
     if (todayEntry) rerenderTodayAfterStateChange();
-    const created = submitAttempt(namedProblem, rating, opts).then((c) => {
-      if (todayEntry) {
-        todayEntry.attempt_id = c.id;
-        syncTodayCache();
-      }
-      syncCatalogCache(book.id);
-      return c;
-    });
     const label = `${book.title} #${problem.number}`;
-    const token = offerUndo(`${label} を評価${rating}で記録`, async () => {
+    let token = 0;
+    const created = submitAttempt(namedProblem, rating, opts).then((res) => {
+      if (res.synced) {
+        if (todayEntry) {
+          todayEntry.attempt_id = res.attempt.id;
+          todayEntry.client_attempt_id = res.attempt.client_attempt_id;
+          todayEntry.pending = false;
+          syncTodayCache();
+        }
+        syncCatalogCache(book.id);
+      } else if (res.queued) {
+        problem._hasPending = true;
+        meta.textContent = formatSrsMeta(
+          problem.srs_last_rating,
+          problem.srs_next_due_date,
+          problem.srs_graduated,
+          problem.attempt_count,
+          problem.srs_min_rating,
+          true
+        );
+        if (todayEntry) {
+          todayEntry.pending = true;
+          todayEntry.client_attempt_id = res.pending.client_attempt_id;
+          rerenderTodayAfterStateChange();
+        }
+        if (lastUndo && lastUndo.token === token) {
+          showToast(`${label} を評価${rating}で仮保存（オンライン時に同期）`, {
+            label: "取り消す",
+            onClick: undoLastRating,
+          });
+        }
+      }
+      return res;
+    });
+    const initialMsg = navigator.onLine
+      ? `${label} を評価${rating}で記録`
+      : `${label} を評価${rating}で仮保存（オンライン時に同期）`;
+    token = offerUndo(initialMsg, async () => {
       restore();
+      if (todayEntry && state.today) {
+        state.today.done_today = (state.today.done_today || []).filter((d) => d !== todayEntry);
+        state.today.solved_today = Math.max(0, state.today.solved_today - 1);
+        if (todayEntry.flippedStreak) {
+          state.today.streak_today_done = false;
+          state.today.streak_days = Math.max(0, state.today.streak_days - 1);
+        }
+        renderToday();
+      }
       showToast(`${label} の評価を取り消しました`);
       try {
-        const c = await created;
-        await api(`/api/attempts/${c.id}`, { method: "DELETE" });
-        syncCatalogCache(book.id);
+        const res = await created;
+        if (res.queued) {
+          const cid = res.pending.client_attempt_id;
+          if (!removePendingAttempt(cid) && syncedIdsByClientId.has(cid)) {
+            await api(`/api/attempts/${syncedIdsByClientId.get(cid)}`, { method: "DELETE" });
+          }
+          problem._hasPending = pendingForProblem(problem.id).length > 0;
+          syncCatalogCache(book.id);
+          if (todayEntry && navigator.onLine) loadToday().catch(() => {});
+        } else {
+          await api(`/api/attempts/${res.attempt.id}`, { method: "DELETE" });
+          syncCatalogCache(book.id);
+          if (todayEntry) loadToday().catch(() => {});
+        }
       } catch (err) {
         showToast("取り消しに失敗しました");
         refreshMetaOnly(problem.id, meta);
+        if (todayEntry) loadToday().catch(() => {});
       }
-      // 今日タブ側(済み・キュー)は個別に巻き戻さず、サーバーの状態を取り直して整合させる
-      if (todayEntry) loadToday();
     });
     created.catch(() => {
       clearUndo(token);
       restore();
       // 今日タブ側は個別に巻き戻さず、サーバーの状態を取り直して整合させる
-      if (todayEntry) loadToday();
+      if (todayEntry) loadToday().catch(() => {});
       showToast("保存に失敗しました。もう一度お試しください");
     });
   }
@@ -1640,13 +2216,48 @@ async function toggleProblemHistory(problemId, panelEl, metaEl) {
 }
 
 async function refreshProblemHistory(problemId, panelEl, metaEl) {
-  const detail = await api(`/api/problems/${problemId}`);
-  if (metaEl) {
-    metaEl.textContent = detail.srs_last_rating
-      ? formatSrsMeta(detail.srs_last_rating, detail.srs_next_due_date, detail.srs_graduated, (detail.attempts || []).length, detail.srs_min_rating)
-      : "未着手";
+  const path = `/api/problems/${problemId}`;
+  let detail = null;
+  try {
+    detail = await api(path);
+  } catch (err) {
+    detail = await cacheGet(path);
   }
-  renderProblemHistory(panelEl, detail, metaEl);
+  const pendingList = pendingForProblem(problemId);
+  if (!detail) {
+    if (pendingList.length === 0) {
+      panelEl.innerHTML = "<p class='meta'>オフラインのため履歴を読み込めません。</p>";
+      return;
+    }
+    detail = { id: problemId, attempts: [] };
+  }
+  const baseAttempts = Array.isArray(detail.attempts) ? detail.attempts.slice() : [];
+  const existingCids = new Set(baseAttempts.map((x) => x.client_attempt_id).filter(Boolean));
+  for (const item of pendingList) {
+    if (existingCids.has(item.client_attempt_id)) continue;
+    baseAttempts.push({
+      id: null,
+      client_attempt_id: item.client_attempt_id,
+      rating: item.rating,
+      local_date: item.local_date,
+      source: "solve",
+      memo: item.memo,
+      mistake_type: item.mistake_type,
+      created_at: item.created_at,
+      pending: true,
+    });
+  }
+  const mergedDetail = { ...detail, attempts: baseAttempts };
+  if (metaEl && detail.srs_last_rating != null && pendingList.length === 0) {
+    metaEl.textContent = formatSrsMeta(
+      detail.srs_last_rating,
+      detail.srs_next_due_date,
+      detail.srs_graduated,
+      baseAttempts.length,
+      detail.srs_min_rating
+    );
+  }
+  renderProblemHistory(panelEl, mergedDetail, metaEl);
 }
 
 // 履歴の評価修正・削除は既存の記録を書き換える操作で「追加前のstreak」を復元できないため、
@@ -1685,7 +2296,9 @@ function renderProblemHistory(panelEl, detail, metaEl) {
 }
 
 function renderHistoryText(textEl, a) {
-  const bits = [a.local_date];
+  const bits = [];
+  if (a.pending) bits.push("未同期");
+  bits.push(a.local_date);
   if (a.source === "seed") bits.push("自己申告");
   if (a.source === "import") bits.push("移行データ");
   if (a.mistake_type) bits.push(a.mistake_type);
@@ -1731,6 +2344,32 @@ function renderHistoryAttemptRow(a, problemId, panelEl, metaEl) {
   delBtn.innerHTML = ICON_TRASH;
   delBtn.addEventListener("click", async () => {
     if (!confirm("この記録を削除しますか?間違えて付けた評価を取り消す場合はここから削除できます。")) return;
+    // 未同期の仮保存記録はローカルキューから直接削除する
+    if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
+      removePendingAttempt(a.client_attempt_id);
+      wrap.remove();
+      if (panelEl.children.length === 0) {
+        panelEl.innerHTML = "<p class='meta'>まだ記録がありません。</p>";
+      }
+      if (state.today) {
+        const before = (state.today.done_today || []).length;
+        state.today.done_today = (state.today.done_today || []).filter(
+          (d) => d.client_attempt_id !== a.client_attempt_id
+        );
+        if (state.today.done_today.length < before) {
+          state.today.solved_today = Math.max(0, state.today.solved_today - 1);
+          renderToday();
+        }
+      }
+      if (state.currentBookId) renderBookshelfBook(state.currentBookId);
+      showToast("仮保存の記録を削除しました");
+      return;
+    }
+    const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
+    if (targetId == null) {
+      showToast("削除できませんでした");
+      return;
+    }
     // 2026-09-16: 削除も楽観的更新に統一。先に行を消し、失敗した時だけ履歴パネル全体を
     // 取り直して復元する(個々の行だけを元に戻すより、確実に正しい状態に戻せるため)。
     wrap.remove();
@@ -1738,7 +2377,7 @@ function renderHistoryAttemptRow(a, problemId, panelEl, metaEl) {
       panelEl.innerHTML = "<p class='meta'>まだ記録がありません。</p>";
     }
     try {
-      await api(`/api/attempts/${a.id}`, { method: "DELETE" });
+      await api(`/api/attempts/${targetId}`, { method: "DELETE" });
       syncCatalogCache(state.currentBookId);
       refreshMetaOnly(problemId, metaEl);
     } catch (err) {
@@ -1803,6 +2442,22 @@ function renderHistoryEditPanel(a, problemId, editPanelEl, historyPanelEl, metaE
 
 async function changeHistoryRating(a, newRating, problemId, historyPanelEl, metaEl, badgeEl, textEl, editPanelEl) {
   if (newRating === a.rating) return;
+  if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
+    updatePendingAttempt(a.client_attempt_id, { rating: newRating });
+    a.rating = newRating;
+    badgeEl.style.background = `var(--rate-${a.rating})`;
+    badgeEl.textContent = a.rating;
+    renderHistoryText(textEl, a);
+    renderHistoryEditPanel(a, problemId, editPanelEl, historyPanelEl, metaEl, badgeEl, textEl);
+    const liveDone = (state.today?.done_today || []).find((d) => d.client_attempt_id === a.client_attempt_id);
+    if (liveDone) {
+      liveDone.rating = newRating;
+      renderTodayDoneSection();
+    }
+    showToast("仮保存の評価を更新しました");
+    return;
+  }
+  const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
   const prev = { rating: a.rating, mistake_type: a.mistake_type };
   a.rating = newRating;
   badgeEl.style.background = `var(--rate-${a.rating})`;
@@ -1810,7 +2465,7 @@ async function changeHistoryRating(a, newRating, problemId, historyPanelEl, meta
   renderHistoryText(textEl, a);
   renderHistoryEditPanel(a, problemId, editPanelEl, historyPanelEl, metaEl, badgeEl, textEl);
   try {
-    await api(`/api/attempts/${a.id}/rating`, {
+    await api(`/api/attempts/${targetId}/rating`, {
       method: "PUT",
       body: JSON.stringify({ rating: newRating, mistake_type: a.mistake_type }),
     });
@@ -1838,10 +2493,23 @@ async function changeHistoryMistake(a, mistakeType, problemId, historyPanelEl, m
     );
     renderHistoryText(textEl, a);
   };
+  if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
+    updatePendingAttempt(a.client_attempt_id, { mistake_type: mistakeType });
+    a.mistake_type = mistakeType;
+    rerenderChips();
+    const liveDone = (state.today?.done_today || []).find((d) => d.client_attempt_id === a.client_attempt_id);
+    if (liveDone) {
+      liveDone.mistake_type = mistakeType;
+      renderTodayDoneSection();
+    }
+    showToast("仮保存のミスタイプを更新しました");
+    return;
+  }
+  const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
   a.mistake_type = mistakeType;
   rerenderChips();
   try {
-    await api(`/api/attempts/${a.id}/rating`, {
+    await api(`/api/attempts/${targetId}/rating`, {
       method: "PUT",
       body: JSON.stringify({ rating: a.rating, mistake_type: mistakeType }),
     });
@@ -1855,11 +2523,24 @@ async function changeHistoryMistake(a, mistakeType, problemId, historyPanelEl, m
 }
 
 async function saveHistoryMemo(a, memo, problemId, historyPanelEl, metaEl, textEl) {
+  if (a.pending && a.client_attempt_id && findPendingAttempt(a.client_attempt_id)) {
+    updatePendingAttempt(a.client_attempt_id, { memo });
+    a.memo = memo || null;
+    renderHistoryText(textEl, a);
+    const liveDone = (state.today?.done_today || []).find((d) => d.client_attempt_id === a.client_attempt_id);
+    if (liveDone) {
+      liveDone.memo = a.memo;
+      renderTodayDoneSection();
+    }
+    showToast("仮保存のメモを保存しました");
+    return;
+  }
+  const targetId = a.id ?? syncedIdsByClientId.get(a.client_attempt_id);
   const prevMemo = a.memo;
   a.memo = memo || null;
   renderHistoryText(textEl, a);
   try {
-    await api(`/api/attempts/${a.id}/memo`, { method: "PUT", body: JSON.stringify({ memo }) });
+    await api(`/api/attempts/${targetId}/memo`, { method: "PUT", body: JSON.stringify({ memo }) });
     syncCatalogCache(state.currentBookId);
     showToast("メモを保存しました");
   } catch (err) {
@@ -2722,6 +3403,16 @@ function renderHeatmap(data) {
 
 const RELEASES = [
   {
+    id: "2026-12-13",
+    date: "13/12/2026",
+    title: "オフライン時の問題評価・自動同期に対応",
+    items: [
+      "オフライン中や通信が不安定な時に問題の評価をつけると、端末内に一時保存して画面へ即座に反映し、オンライン復帰時に自動でサーバーへ同期するようにしました",
+      "仮保存した評価はオフラインのまま取り消し(Z/取り消す)や評価・ミスタイプ・メモの編集もできます",
+      "画面上部にオフライン・未同期件数の状態バー(手動の「今すぐ同期」ボタン付き)を追加し、Service Workerでアプリ本体もオフライン起動できるようにしました",
+    ],
+  },
+  {
     id: "2026-12-01",
     date: "01/12/2026",
     title: "文系の数学 実戦力向上編を追加・問題タイトル表示",
@@ -3204,18 +3895,22 @@ document.getElementById("shortcut-help-btn").addEventListener("click", () => {
 // ---------- 起動 ----------
 
 async function init() {
+  renderSyncBanner();
   // 2026-09-28: 以前はミス分類→今日タブ→統計の順に1つずつ待っていた。互いに独立なので同時に始める
   // (ミス分類は評価パネルを開くまで使わないので、前回分を即使い、最新は裏で差し替える)。
   loadWithCache("/api/mistake-types", (data) => {
     state.mistakeTypes = data;
   }).catch(() => {});
   renderDateNav();
-  const today = loadToday();
+  const today = loadToday().catch(() => {});
   // 統計タブは従来「タブを開いた時だけ」読み込んでいたため、今日タブなどで数分過ごしてから
   // 統計タブを開くと毎回そこで待たされていた。起動直後の今日タブ表示をブロックしないよう
   // awaitはせず、裏で先に読み込んでキャッシュを温めておく(2026-09-19、とっつー要望)。
   loadStats().catch(() => {});
   await today;
+  if (navigator.onLine && pendingAttempts.length > 0) {
+    flushPendingAttempts();
+  }
 
   try {
     if (!localStorage.getItem("drill_onboarding_seen")) {
@@ -3232,16 +3927,35 @@ async function init() {
 // 2026-09-07: 本棚タブがこの起点から漏れていて、開いたまま他端末で評価しても
 // タブ復帰時に反映されないバグがあったため追加(今日タブ・統計タブは元から対象済み)。
 function refreshActiveTab() {
-  loadToday();
-  if (document.getElementById("tab-stats").classList.contains("active")) loadStats();
+  loadToday().catch(() => {});
+  if (document.getElementById("tab-stats").classList.contains("active")) loadStats().catch(() => {});
   if (document.getElementById("tab-bookshelf").classList.contains("active") && state.currentBookId) {
-    renderBookshelfBook(state.currentBookId);
+    renderBookshelfBook(state.currentBookId).catch(() => {});
   }
+  if (document.getElementById("tab-notes").classList.contains("active")) fetchAndRenderNotes().catch(() => {});
 }
+
+async function syncAndRefreshActiveTab() {
+  renderSyncBanner();
+  if (navigator.onLine && pendingAttempts.length > 0) {
+    const res = await flushPendingAttempts();
+    // flushPendingAttempts内でsynced > 0の時はすでにrefreshActiveTab()を呼んでいる
+    if (res.synced > 0) return;
+  }
+  refreshActiveTab();
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") refreshActiveTab();
+  if (document.visibilityState === "visible") syncAndRefreshActiveTab();
 });
-window.addEventListener("online", refreshActiveTab);
+window.addEventListener("online", syncAndRefreshActiveTab);
+window.addEventListener("offline", renderSyncBanner);
+window.addEventListener("storage", (e) => {
+  if (e.key === PENDING_ATTEMPTS_KEY) {
+    pendingAttempts = loadPendingAttempts();
+    renderSyncBanner();
+  }
+});
 
 init();
 

@@ -574,7 +574,7 @@ def _solved_on_date(conn, date: str):
     呼ぶ共通処理(2026-09-24、履歴閲覧機能追加時に切り出し)。"""
     return rows_to_dicts(
         conn.execute(
-            f"SELECT a.id AS attempt_id, a.rating AS rating, a.memo AS memo, "
+            f"SELECT a.id AS attempt_id, a.client_attempt_id AS client_attempt_id, a.rating AS rating, a.memo AS memo, "
             f"a.mistake_type AS mistake_type, a.created_at AS created_at, "
             "NOT EXISTS (SELECT 1 FROM attempts a2 WHERE a2.problem_id = a.problem_id AND a2.id < a.id) AS is_new, "
             f"{PROBLEM_DISPLAY_COLS} "
